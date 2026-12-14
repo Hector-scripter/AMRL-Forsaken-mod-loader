@@ -1,4 +1,26 @@
 (() => {
+  const EXTENSION_VERSION = "1.1.0";
+  const CHANGELOG_ENTRIES = [
+    {
+      version: "1.1.0",
+      date: "New Update",
+      highlights: [
+        "Shared Mod Shop: Published mods now sync across all users via the live database.",
+        "Live Editing & Featuring: Authors can edit their published mods directly, and featured mods stay pinned at the top.",
+        "AMRL Continue Row: Quickly relaunch recently played mods straight from the Roblox Home page.",
+        "Multi-Mod Launch Picker: Choose a single mod or launch all enabled mods together when clicking Play."
+      ]
+    },
+    {
+      version: "1.0.0",
+      date: "Initial Release",
+      highlights: [
+        "Added AMLR Forsaken Manager panel and Roblox sidebar shortcut.",
+        "Local mod toggling, target Place ID redirection, and Mod Shop publishing."
+      ]
+    }
+  ];
+
   const DEFAULT_PLACE_ID = "18687417158";
   const SHOP_CATALOG_URL = "";
   const FEATURE_ADMIN_USERNAME = "heitorm20003";
@@ -355,6 +377,93 @@
       .replace(/"/g, "&quot;");
   }
 
+  function closeChangelogModal() {
+    const modal = document.getElementById("amlr-changelog-modal");
+    if (modal) modal.remove();
+    chrome.storage.local.set({ amlrLastSeenChangelogVersion: EXTENSION_VERSION });
+  }
+
+  function openChangelogModal() {
+    if (document.getElementById("amlr-changelog-modal")) return;
+
+    const modal = document.createElement("div");
+    modal.id = "amlr-changelog-modal";
+    modal.style.cssText = [
+      "position:fixed",
+      "inset:0",
+      "background:rgba(6,8,14,0.75)",
+      "display:flex",
+      "align-items:center",
+      "justify-content:center",
+      "z-index:1000001",
+      "padding:16px",
+      "font-family:system-ui,-apple-system,sans-serif"
+    ].join(";");
+
+    const releasesHtml = CHANGELOG_ENTRIES.map((release, idx) => {
+      const isLatest = idx === 0;
+      const itemsHtml = release.highlights
+        .map(
+          (line) =>
+            `<li style="margin-bottom:6px;line-height:1.4;color:#cbd5e1;font-size:13px;">${escapeHtml(line)}</li>`
+        )
+        .join("");
+
+      return `
+        <div style="background:${isLatest ? "#1e2436" : "#181c28"};border:1px solid ${isLatest ? "#3b82f6" : "#2a3042"};border-radius:10px;padding:12px 14px;margin-bottom:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong style="font-size:15px;color:#ffffff;">v${escapeHtml(release.version)}</strong>
+              ${
+                isLatest
+                  ? `<span style="font-size:10px;font-weight:700;letter-spacing:0.4px;background:#1d4ed8;color:#dbeafe;padding:2px 7px;border-radius:5px;">LATEST</span>`
+                  : ""
+              }
+            </div>
+            <span style="font-size:12px;color:#93c5fd;">${escapeHtml(release.date)}</span>
+          </div>
+          <ul style="margin:0;padding-left:18px;">
+            ${itemsHtml}
+          </ul>
+        </div>
+      `;
+    }).join("");
+
+    modal.innerHTML = `
+      <div style="width:460px;max-width:100%;max-height:80vh;display:flex;flex-direction:column;background:#141720;color:#f0f2f7;border:1px solid #333c52;border-radius:14px;padding:16px;box-shadow:0 18px 44px rgba(0,0,0,0.78);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div>
+            <strong style="font-size:17px;color:#ffffff;">AMLR Changelog</strong>
+            <div style="font-size:12px;color:#9fb0cc;margin-top:2px;">Recent updates & improvements</div>
+          </div>
+          <button id="amlr-changelog-close" type="button" style="background:#262b3a;color:#fff;border:none;border-radius:8px;padding:5px 11px;font-size:13px;font-weight:600;cursor:pointer;">✕</button>
+        </div>
+        <div style="overflow-y:auto;flex:1;padding-right:2px;">
+          ${releasesHtml}
+        </div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid #262b3a;display:flex;justify-content:flex-end;">
+          <button id="amlr-changelog-gotit" type="button" style="border:none;border-radius:8px;padding:8px 18px;font-size:13px;font-weight:700;background:#3559e0;color:#fff;cursor:pointer;">Got it</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeChangelogModal();
+    });
+    modal.querySelector("#amlr-changelog-close")?.addEventListener("click", closeChangelogModal);
+    modal.querySelector("#amlr-changelog-gotit")?.addEventListener("click", closeChangelogModal);
+  }
+
+  function checkAndShowChangelogOnUpdate() {
+    chrome.storage.local.get({ amlrLastSeenChangelogVersion: "" }, (data) => {
+      if (data.amlrLastSeenChangelogVersion !== EXTENSION_VERSION) {
+        openChangelogModal();
+      }
+    });
+  }
+
   function resolveTargetPlaceId(mods) {
     const enabledWithPlace = mods.filter(
       (m) => m.enabled && m.placeId && /^\d+$/.test(String(m.placeId).trim())
@@ -501,7 +610,11 @@
     if (!isHomePage()) return null;
 
     const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, a, span, div")).filter((el) => {
-      if (el.closest("#amlr-ext-panel, #amlr-continue-section, #amlr-sidebar-btn, #amlr-mod-picker-modal")) {
+      if (
+        el.closest(
+          "#amlr-ext-panel, #amlr-continue-section, #amlr-sidebar-btn, #amlr-mod-picker-modal, #amlr-changelog-modal"
+        )
+      ) {
         return false;
       }
       const txt = (el.textContent || "").trim().toLowerCase();
@@ -729,9 +842,15 @@
     ].join(";");
 
     panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
-        <strong style="font-size:17px;letter-spacing:0.3px;">AMLR Forsaken Manager</strong>
-        <button id="amlr-close-btn" title="Close menu" style="background:#262b3a;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:14px;font-weight:600;cursor:pointer;">✕</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <strong style="font-size:17px;letter-spacing:0.3px;">AMLR Forsaken Manager</strong>
+          <span style="font-size:11px;color:#93c5fd;background:#1e263b;padding:2px 6px;border-radius:5px;">v${escapeHtml(EXTENSION_VERSION)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button id="amlr-changelog-btn" title="View Changelog" style="background:#232836;color:#93c5fd;border:1px solid #35415e;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;">What's New</button>
+          <button id="amlr-close-btn" title="Close menu" style="background:#262b3a;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:14px;font-weight:600;cursor:pointer;">✕</button>
+        </div>
       </div>
       <div style="display:flex;gap:8px;margin-bottom:14px;">
         <button id="amlr-tab-installed" style="flex:1;padding:10px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;background:#3559e0;">My Mods</button>
@@ -744,6 +863,9 @@
 
     document.body.appendChild(panel);
 
+    document.getElementById("amlr-changelog-btn").addEventListener("click", () => {
+      openChangelogModal();
+    });
     document.getElementById("amlr-close-btn").addEventListener("click", () => {
       panel.style.display = "none";
     });
@@ -1443,7 +1565,9 @@
     const btn = target.closest("button, a, [role='button']");
     if (
       !btn ||
-      btn.closest("#amlr-ext-panel, #amlr-continue-section, #amlr-mod-picker-modal") ||
+      btn.closest(
+        "#amlr-ext-panel, #amlr-continue-section, #amlr-mod-picker-modal, #amlr-changelog-modal"
+      ) ||
       btn.id === "amlr-open-mods-btn" ||
       btn.id === "amlr-sidebar-btn"
     ) {
@@ -1500,4 +1624,5 @@
   injectModsButtonBesidePlay();
   renderAmrlContinueSection();
   openOverlay();
+  checkAndShowChangelogOnUpdate();
 })();
