@@ -4,6 +4,9 @@
   const FEATURE_ADMIN_USERNAME = "heitorm20003";
   const MAX_RECENT_ITEMS = 12;
 
+  const SUPABASE_URL = "https://agnjmpiikzfxsqmoqsma.supabase.co";
+  const SUPABASE_ANON_KEY = "sb_publishable_byearH-TOqEq_doBiHeZ_g_ECe3Bpvo";
+
   const IGNORED_SIDEBAR_LABELS = new Set([
     "sandbox",
     "themes",
@@ -20,6 +23,122 @@
   let editingModId = null;
   const placeDetailsCache = new Map();
   const placeIconCache = new Map();
+
+  function hasSupabaseConfig() {
+    return Boolean(
+      SUPABASE_URL &&
+        SUPABASE_ANON_KEY &&
+        /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(SUPABASE_URL.trim())
+    );
+  }
+
+  function getSupabaseHeaders(extra = {}) {
+    return {
+      apikey: SUPABASE_ANON_KEY.trim(),
+      Authorization: `Bearer ${SUPABASE_ANON_KEY.trim()}`,
+      ...extra
+    };
+  }
+
+  function mapDbRowToMod(row, isRemote = true) {
+    return {
+      id: String(row.id),
+      name: String(row.name || ""),
+      version: String(row.version || "1.0"),
+      author: String(row.author || "Unknown"),
+      credits: row.credits ? String(row.credits).trim() : "",
+      description: String(row.description || ""),
+      placeId: row.place_id
+        ? String(row.place_id).trim()
+        : row.placeId
+          ? String(row.placeId).trim()
+          : "",
+      featured: Boolean(row.featured),
+      isRemote
+    };
+  }
+
+  function mapModToDbPayload(mod) {
+    return {
+      id: String(mod.id),
+      name: String(mod.name),
+      version: String(mod.version || "1.0"),
+      author: String(mod.author || "Unknown"),
+      credits: String(mod.credits || "").trim(),
+      description: String(mod.description || ""),
+      place_id: mod.placeId ? String(mod.placeId).trim() : "",
+      featured: Boolean(mod.featured)
+    };
+  }
+
+  async function fetchSupabaseMods() {
+    if (!hasSupabaseConfig()) return null;
+    const baseUrl = SUPABASE_URL.trim().replace(/\/+$/, "");
+    const url = `${baseUrl}/rest/v1/mods?select=*&order=featured.desc,created_at.desc`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: getSupabaseHeaders(),
+      cache: "no-store"
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Supabase GET failed (${res.status}): ${errText}`);
+    }
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((r) => r && r.id && r.name).map((r) => mapDbRowToMod(r, true));
+  }
+
+  async function insertSupabaseMod(mod) {
+    if (!hasSupabaseConfig()) return null;
+    const baseUrl = SUPABASE_URL.trim().replace(/\/+$/, "");
+    const url = `${baseUrl}/rest/v1/mods`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: getSupabaseHeaders({
+        "Content-Type": "application/json",
+        Prefer: "return=representation"
+      }),
+      body: JSON.stringify(mapModToDbPayload(mod))
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Supabase POST failed (${res.status}): ${errText}`);
+    }
+    const created = await res.json();
+    return Array.isArray(created) && created[0] ? mapDbRowToMod(created[0], true) : mod;
+  }
+
+  async function updateSupabaseMod(modId, updates) {
+    if (!hasSupabaseConfig()) return null;
+    const baseUrl = SUPABASE_URL.trim().replace(/\/+$/, "");
+    const url = `${baseUrl}/rest/v1/mods?id=eq.${encodeURIComponent(String(modId))}`;
+    const body = {};
+    if (typeof updates.name !== "undefined") body.name = String(updates.name);
+    if (typeof updates.version !== "undefined") body.version = String(updates.version);
+    if (typeof updates.author !== "undefined") body.author = String(updates.author);
+    if (typeof updates.credits !== "undefined") body.credits = String(updates.credits).trim();
+    if (typeof updates.description !== "undefined") body.description = String(updates.description);
+    if (typeof updates.placeId !== "undefined") {
+      body.place_id = updates.placeId ? String(updates.placeId).trim() : "";
+    }
+    if (typeof updates.featured !== "undefined") body.featured = Boolean(updates.featured);
+
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: getSupabaseHeaders({
+        "Content-Type": "application/json",
+        Prefer: "return=representation"
+      }),
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Supabase PATCH failed (${res.status}): ${errText}`);
+    }
+    const updated = await res.json();
+    return Array.isArray(updated) && updated[0] ? mapDbRowToMod(updated[0], true) : null;
+  }
 
   function isFeatureAdmin(username) {
     return (
@@ -539,28 +658,44 @@
   }
 
   async function refreshRemoteShop() {
-    if (!SHOP_CATALOG_URL) return;
-    try {
-      const res = await fetch(SHOP_CATALOG_URL, { cache: "no-store" });
-      if (!res.ok) return;
-      const remoteList = await res.json();
-      if (Array.isArray(remoteList)) {
-        remoteShopMods = remoteList
-          .filter((item) => item && item.name)
-          .map((item) => ({
-            id: item.id || item.name.toLowerCase().replace(/\s+/g, "-"),
-            name: String(item.name),
-            version: String(item.version || "1.0"),
-            author: String(item.author || "Unknown"),
-            credits: item.credits ? String(item.credits).trim() : "",
-            description: String(item.description || ""),
-            placeId: item.placeId ? String(item.placeId).trim() : "",
-            featured: Boolean(item.featured),
-            isRemote: true
-          }));
-        renderPanelContent();
+    let loadedFromDb = false;
+
+    if (hasSupabaseConfig()) {
+      try {
+        const dbMods = await fetchSupabaseMods();
+        if (Array.isArray(dbMods)) {
+          remoteShopMods = dbMods;
+          loadedFromDb = true;
+          renderPanelContent();
+        }
+      } catch (err) {
+        console.error("AMLR Supabase fetch failed:", err);
       }
-    } catch (_) {}
+    }
+
+    if (!loadedFromDb && SHOP_CATALOG_URL) {
+      try {
+        const res = await fetch(SHOP_CATALOG_URL, { cache: "no-store" });
+        if (!res.ok) return;
+        const remoteList = await res.json();
+        if (Array.isArray(remoteList)) {
+          remoteShopMods = remoteList
+            .filter((item) => item && item.name)
+            .map((item) => ({
+              id: item.id || item.name.toLowerCase().replace(/\s+/g, "-"),
+              name: String(item.name),
+              version: String(item.version || "1.0"),
+              author: String(item.author || "Unknown"),
+              credits: item.credits ? String(item.credits).trim() : "",
+              description: String(item.description || ""),
+              placeId: item.placeId ? String(item.placeId).trim() : "",
+              featured: Boolean(item.featured),
+              isRemote: true
+            }));
+          renderPanelContent();
+        }
+      } catch (_) {}
+    }
   }
 
   function openOverlay() {
@@ -568,6 +703,7 @@
     if (existing) {
       existing.style.display = "flex";
       renderPanelContent();
+      refreshRemoteShop();
       return;
     }
 
@@ -619,6 +755,7 @@
     document.getElementById("amlr-tab-shop").addEventListener("click", () => {
       activeTab = "shop";
       renderPanelContent();
+      refreshRemoteShop();
     });
 
     detectRobloxUsername().then(() => renderPanelContent());
@@ -894,21 +1031,21 @@
             });
           } else {
             const mergedMap = new Map();
-            publishedMods.forEach((m) => {
-              mergedMap.set(m.id, {
-                ...m,
-                isLocalPublished: true,
-                featured: Boolean(m.featured) || featuredIds.includes(m.id)
+            remoteShopMods.forEach((rMod) => {
+              mergedMap.set(rMod.id, {
+                ...rMod,
+                isLocalPublished: false,
+                featured: Boolean(rMod.featured) || featuredIds.includes(rMod.id)
               });
             });
-            remoteShopMods.forEach((rMod) => {
-              if (!mergedMap.has(rMod.id)) {
-                mergedMap.set(rMod.id, {
-                  ...rMod,
-                  isLocalPublished: false,
-                  featured: Boolean(rMod.featured) || featuredIds.includes(rMod.id)
-                });
-              }
+            publishedMods.forEach((m) => {
+              const existing = mergedMap.get(m.id);
+              mergedMap.set(m.id, {
+                ...(existing || {}),
+                ...m,
+                isLocalPublished: true,
+                featured: Boolean(m.featured) || Boolean(existing?.featured) || featuredIds.includes(m.id)
+              });
             });
 
             const combinedShop = Array.from(mergedMap.values()).sort((a, b) => {
@@ -925,12 +1062,16 @@
             } else {
               combinedShop.forEach((shopMod) => {
                 const alreadyInstalled = installedMods.some((m) => m.id === shopMod.id);
-                const isOwnPublished =
-                  shopMod.isLocalPublished &&
-                  (!currentUsername ||
-                    !shopMod.author ||
-                    shopMod.author.toLowerCase() === currentUsername.toLowerCase() ||
-                    shopMod.author === "Anonymous");
+                const matchesUser =
+                  currentUsername &&
+                  shopMod.author &&
+                  shopMod.author.toLowerCase() === currentUsername.toLowerCase();
+                const canEditOrUnpublish =
+                  Boolean(matchesUser) ||
+                  Boolean(
+                    shopMod.isLocalPublished &&
+                      (!shopMod.author || shopMod.author === "Anonymous" || !currentUsername)
+                  );
 
                 const card = document.createElement("div");
                 card.style.cssText = shopMod.featured
@@ -949,11 +1090,11 @@
                   ? `<button class="amlr-feature-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:${shopMod.featured ? "#1f2937" : "#facc15"};background:${shopMod.featured ? "#facc15" : "#3a3118"};">${shopMod.featured ? "Unfeature" : "★ Feature"}</button>`
                   : "";
 
-                const editBtnHtml = isOwnPublished
+                const editBtnHtml = canEditOrUnpublish
                   ? `<button class="amlr-edit-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:#e0e7ff;background:#313b5c;">Edit</button>`
                   : "";
 
-                const deleteShopBtnHtml = isOwnPublished
+                const deleteShopBtnHtml = shopMod.isLocalPublished
                   ? `<button class="amlr-unpublish-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;color:#fca5a5;background:#3a2329;">Unpublish</button>`
                   : "";
 
@@ -1001,40 +1142,66 @@
                 }
 
                 if (canFeature) {
-                  card.querySelector(".amlr-feature-btn").addEventListener("click", () => {
+                  card.querySelector(".amlr-feature-btn").addEventListener("click", async () => {
                     const currentlyFeatured = shopMod.featured;
-                    const nextFeaturedIds = currentlyFeatured
-                      ? featuredIds.filter((id) => id !== shopMod.id)
-                      : Array.from(new Set([...featuredIds, shopMod.id]));
+                    const nextFeatured = !currentlyFeatured;
+                    const nextFeaturedIds = nextFeatured
+                      ? Array.from(new Set([...featuredIds, shopMod.id]))
+                      : featuredIds.filter((id) => id !== shopMod.id);
 
                     const updatedPublished = publishedMods.map((m) =>
-                      m.id === shopMod.id ? { ...m, featured: !currentlyFeatured } : m
+                      m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
                     );
+                    remoteShopMods = remoteShopMods.map((m) =>
+                      m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
+                    );
+
+                    try {
+                      await updateSupabaseMod(shopMod.id, { featured: nextFeatured });
+                    } catch (err) {
+                      console.error("AMLR Supabase feature update failed:", err);
+                    }
 
                     saveFeaturedModIds(nextFeaturedIds, () => {
                       saveUserPublishedMods(updatedPublished, () => {
                         const statusEl = document.getElementById("amlr-launch-status");
                         if (statusEl) {
-                          statusEl.textContent = !currentlyFeatured
+                          statusEl.textContent = nextFeatured
                             ? `Featured "${shopMod.name}"!`
                             : `Removed "${shopMod.name}" from Featured.`;
                         }
                         renderPanelContent();
+                        refreshRemoteShop();
                       });
                     });
                   });
                 }
 
-                if (isOwnPublished) {
+                if (canEditOrUnpublish) {
                   card.querySelector(".amlr-edit-btn").addEventListener("click", () => {
                     editingModId = shopMod.id;
+                    if (!publishedMods.some((m) => m.id === shopMod.id)) {
+                      publishedMods.push({
+                        id: shopMod.id,
+                        name: shopMod.name,
+                        version: shopMod.version,
+                        author: shopMod.author,
+                        credits: shopMod.credits || "",
+                        description: shopMod.description,
+                        placeId: shopMod.placeId || "",
+                        featured: Boolean(shopMod.featured)
+                      });
+                      saveUserPublishedMods(publishedMods);
+                    }
                     renderPanelContent();
                     const formEl = document.getElementById("amlr-publish-form");
                     if (formEl) {
                       formEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
                     }
                   });
+                }
 
+                if (shopMod.isLocalPublished) {
                   card.querySelector(".amlr-unpublish-btn").addEventListener("click", () => {
                     if (editingModId === shopMod.id) {
                       editingModId = null;
@@ -1052,7 +1219,9 @@
             }
 
             const modBeingEdited = editingModId
-              ? publishedMods.find((m) => m.id === editingModId) || null
+              ? publishedMods.find((m) => m.id === editingModId) ||
+                remoteShopMods.find((m) => m.id === editingModId) ||
+                null
               : null;
             if (editingModId && !modBeingEdited) {
               editingModId = null;
@@ -1190,7 +1359,17 @@
               const modData = await buildModFromInputs();
               if (!modData) return;
 
+              const statusEl = document.getElementById("amlr-launch-status");
+
               if (modBeingEdited) {
+                let dbSynced = false;
+                try {
+                  await updateSupabaseMod(modBeingEdited.id, modData);
+                  dbSynced = true;
+                } catch (err) {
+                  console.error("AMLR Supabase update failed:", err);
+                }
+
                 const updatedPublished = publishedMods.map((m) =>
                   m.id === modBeingEdited.id ? modData : m
                 );
@@ -1211,21 +1390,33 @@
                 editingModId = null;
                 saveUserPublishedMods(updatedPublished, () => {
                   saveInstalledMods(updatedInstalled, () => {
-                    const statusEl = document.getElementById("amlr-launch-status");
                     if (statusEl) {
-                      statusEl.textContent = `Saved changes to "${modData.name}"!`;
+                      statusEl.textContent = dbSynced
+                        ? `Saved & synced "${modData.name}" to database!`
+                        : `Saved changes to "${modData.name}" locally.`;
                     }
                     renderPanelContent();
+                    refreshRemoteShop();
                   });
                 });
               } else {
-                publishedMods.push(modData);
-                saveUserPublishedMods(publishedMods, () => {
-                  const statusEl = document.getElementById("amlr-launch-status");
+                let dbSynced = false;
+                try {
+                  await insertSupabaseMod(modData);
+                  dbSynced = true;
+                } catch (err) {
+                  console.error("AMLR Supabase insert failed:", err);
+                }
+
+                const nextPublished = dbSynced ? publishedMods : [...publishedMods, modData];
+                saveUserPublishedMods(nextPublished, () => {
                   if (statusEl) {
-                    statusEl.textContent = `Published "${modData.name}" by ${modData.author}!`;
+                    statusEl.textContent = dbSynced
+                      ? `Published "${modData.name}" to shared Mod Shop!`
+                      : `Published "${modData.name}" locally.`;
                   }
                   renderPanelContent();
+                  refreshRemoteShop();
                 });
               }
             });
