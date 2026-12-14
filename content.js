@@ -1,9 +1,20 @@
 (() => {
-  const EXTENSION_VERSION = "1.1.0";
+  const EXTENSION_VERSION = "1.2.0";
+  const GITHUB_REPO_URL = "https://github.com/Hector-scripter/AMRL-Forsaken-mod-loader/tree/main";
   const CHANGELOG_ENTRIES = [
     {
-      version: "1.1.0",
+      version: "1.2.0",
       date: "New Update",
+      highlights: [
+        "Place Events on Mods: Automatically fetches active and upcoming Roblox events from each mod's target Place ID and displays them right on mod cards.",
+        "Direct Event Links: Click any event badge on a mod card to view the official Roblox event page.",
+        "Page-Specific Scope: AMLR now runs exclusively on the Roblox Home page and the Forsaken game page.",
+        "Cleaner Navigation: Removed the sidebar shortcut button; access AMLR via the Mods button beside Play on Forsaken or Open Menu in AMRL continue."
+      ]
+    },
+    {
+      version: "1.1.0",
+      date: "Previous Update",
       highlights: [
         "Shared Mod Shop: Published mods now sync across all users via the live database.",
         "Live Editing & Featuring: Authors can edit their published mods directly, and featured mods stay pinned at the top.",
@@ -15,8 +26,7 @@
       version: "1.0.0",
       date: "Initial Release",
       highlights: [
-        "Added AMLR Forsaken Manager panel and Roblox sidebar shortcut.",
-        "Local mod toggling, target Place ID redirection, and Mod Shop publishing."
+        "Added AMLR Forsaken Manager panel, local mod toggling, target Place ID redirection, and Mod Shop publishing."
       ]
     }
   ];
@@ -29,22 +39,45 @@
   const SUPABASE_URL = "https://agnjmpiikzfxsqmoqsma.supabase.co";
   const SUPABASE_ANON_KEY = "sb_publishable_byearH-TOqEq_doBiHeZ_g_ECe3Bpvo";
 
-  const IGNORED_SIDEBAR_LABELS = new Set([
-    "sandbox",
-    "themes",
-    "rovalra store",
-    "betterblox mode",
-    "amlr"
-  ]);
-
   const DEFAULT_INSTALLED_MODS = [];
 
   let activeTab = "installed";
   let remoteShopMods = [];
   let cachedRobloxUsername = null;
   let editingModId = null;
+  let lastCheckedHref = "";
   const placeDetailsCache = new Map();
   const placeIconCache = new Map();
+  const placeEventsCache = new Map();
+
+  function isHomePage() {
+    const path = window.location.pathname.toLowerCase();
+    return path === "/" || path === "/home" || /^\/[a-z]{2}(?:-[a-z]{2})?\/home\/?$/.test(path);
+  }
+
+  function isForsakenPage() {
+    const path = window.location.pathname.toLowerCase();
+    return new RegExp(
+      `^(?:\\/[a-z]{2}(?:-[a-z]{2})?)?\\/games\\/${DEFAULT_PLACE_ID}(?:\\/|$)`
+    ).test(path);
+  }
+
+  function isAllowedAmlrPage() {
+    return isHomePage() || isForsakenPage();
+  }
+
+  function cleanupInjectedAmlrUi() {
+    [
+      "amlr-ext-panel",
+      "amlr-continue-section",
+      "amlr-open-mods-btn",
+      "amlr-mod-picker-modal",
+      "amlr-changelog-modal"
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.remove();
+    });
+  }
 
   function hasSupabaseConfig() {
     return Boolean(
@@ -169,11 +202,6 @@
     );
   }
 
-  function isHomePage() {
-    const path = window.location.pathname.toLowerCase();
-    return path === "/" || path === "/home" || /^\/[a-z]{2}(?:-[a-z]{2})?\/home\/?$/.test(path);
-  }
-
   function getInstalledMods(callback) {
     chrome.storage.local.get({ amlrInstalledMods: DEFAULT_INSTALLED_MODS }, (data) => {
       const filtered = (data.amlrInstalledMods || []).filter((m) => m.id !== "amlr-core");
@@ -294,7 +322,7 @@
     return null;
   }
 
-  async function fetchPlaceOwner(placeId) {
+  async function fetchPlaceDetails(placeId) {
     const cleanId = String(placeId || "").trim();
     if (!/^\d+$/.test(cleanId)) return null;
     if (placeDetailsCache.has(cleanId)) return placeDetailsCache.get(cleanId);
@@ -307,15 +335,24 @@
       if (res.ok) {
         const list = await res.json();
         if (Array.isArray(list) && list.length > 0) {
-          const ownerName = list[0].builder || list[0].universeName || null;
-          placeDetailsCache.set(cleanId, ownerName);
-          return ownerName;
+          const info = {
+            ownerName: list[0].builder || list[0].universeName || null,
+            universeId: list[0].universeId ? String(list[0].universeId) : null,
+            placeName: list[0].name || null
+          };
+          placeDetailsCache.set(cleanId, info);
+          return info;
         }
       }
     } catch (_) {}
 
     placeDetailsCache.set(cleanId, null);
     return null;
+  }
+
+  async function fetchPlaceOwner(placeId) {
+    const details = await fetchPlaceDetails(placeId);
+    return details ? details.ownerName : null;
   }
 
   function getEffectiveIconPlaceId(placeId) {
@@ -360,6 +397,110 @@
     }
   }
 
+  async function fetchEventsForPlace(placeId) {
+    const effectiveId = getEffectiveIconPlaceId(placeId);
+    if (!/^\d+$/.test(effectiveId)) return [];
+    if (placeEventsCache.has(effectiveId)) return placeEventsCache.get(effectiveId);
+
+    try {
+      const details = await fetchPlaceDetails(effectiveId);
+      const universeId = details?.universeId;
+      if (!universeId) {
+        placeEventsCache.set(effectiveId, []);
+        return [];
+      }
+
+      const url = `https://apis.roblox.com/virtual-events/v1/universes/${encodeURIComponent(universeId)}/virtual-events?fromUtc=${encodeURIComponent(new Date().toISOString())}`;
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) {
+        placeEventsCache.set(effectiveId, []);
+        return [];
+      }
+
+      const json = await res.json();
+      const rawEvents = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+      const now = Date.now();
+
+      const parsedEvents = rawEvents
+        .filter((ev) => ev && (ev.title || ev.displayTitle))
+        .map((ev) => {
+          const startMs = ev.eventTime?.startUtc ? Date.parse(ev.eventTime.startUtc) : null;
+          const endMs = ev.eventTime?.endUtc ? Date.parse(ev.eventTime.endUtc) : null;
+          const isLive =
+            ev.eventStatus === "active" ||
+            (startMs && endMs && now >= startMs && now <= endMs);
+
+          return {
+            id: String(ev.id || ""),
+            title: String(ev.displayTitle || ev.title || "Place Event"),
+            startUtc: ev.eventTime?.startUtc || null,
+            endUtc: ev.eventTime?.endUtc || null,
+            isLive,
+            url: ev.id
+              ? `https://www.roblox.com/events/${encodeURIComponent(String(ev.id))}`
+              : `https://www.roblox.com/games/${encodeURIComponent(effectiveId)}`
+          };
+        })
+        .filter((ev) => !ev.endUtc || Date.parse(ev.endUtc) >= now);
+
+      placeEventsCache.set(effectiveId, parsedEvents);
+      return parsedEvents;
+    } catch (_) {
+      placeEventsCache.set(effectiveId, []);
+      return [];
+    }
+  }
+
+  async function fetchEventsForPlacesBatch(placeIds) {
+    const uniqueIds = Array.from(
+      new Set(
+        (placeIds || [])
+          .map((id) => getEffectiveIconPlaceId(id))
+          .filter((id) => /^\d+$/.test(id) && !placeEventsCache.has(id))
+      )
+    );
+    if (uniqueIds.length === 0) return;
+    await Promise.all(uniqueIds.map((id) => fetchEventsForPlace(id)));
+  }
+
+  function formatEventDateShort(isoStr) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function buildPlaceEventsHtml(placeId) {
+    const effectiveId = getEffectiveIconPlaceId(placeId);
+    const events = placeEventsCache.get(effectiveId) || [];
+    if (events.length === 0) return "";
+
+    const shown = events.slice(0, 2);
+    const extraCount = events.length - shown.length;
+
+    const badges = shown
+      .map((ev) => {
+        const statusLabel = ev.isLive
+          ? `<span style="color:#4ade80;font-weight:700;">● LIVE</span>`
+          : `<span style="color:#c4b5fd;">📅 ${escapeHtml(formatEventDateShort(ev.startUtc) || "Upcoming")}</span>`;
+
+        return `
+          <a href="${escapeHtml(ev.url)}" target="_blank" rel="noopener noreferrer" title="Open Roblox Event: ${escapeHtml(ev.title)}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:5px;padding:4px 8px;border-radius:6px;background:#241e38;border:1px solid #4c3d75;color:#ede9fe;font-size:11px;text-decoration:none;">
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;">🎉 ${escapeHtml(ev.title)}</span>
+            <span style="flex-shrink:0;">${statusLabel}</span>
+          </a>
+        `;
+      })
+      .join("");
+
+    const moreHtml =
+      extraCount > 0
+        ? `<div style="font-size:11px;color:#c4b5fd;margin-top:3px;">+${extraCount} more place event${extraCount > 1 ? "s" : ""}</div>`
+        : "";
+
+    return `<div style="margin-top:4px;">${badges}${moreHtml}</div>`;
+  }
+
   function renderModIconHtml(placeId, sizePx = 46) {
     const effectiveId = getEffectiveIconPlaceId(placeId);
     const iconUrl = placeIconCache.get(effectiveId);
@@ -384,6 +525,7 @@
   }
 
   function openChangelogModal() {
+    if (!isAllowedAmlrPage()) return;
     if (document.getElementById("amlr-changelog-modal")) return;
 
     const modal = document.createElement("div");
@@ -441,7 +583,8 @@
         <div style="overflow-y:auto;flex:1;padding-right:2px;">
           ${releasesHtml}
         </div>
-        <div style="margin-top:10px;padding-top:10px;border-top:1px solid #262b3a;display:flex;justify-content:flex-end;">
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid #262b3a;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <button id="amlr-changelog-missed-update" type="button" style="border:1px solid #35415e;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:600;background:#1e2436;color:#93c5fd;cursor:pointer;">think you missed out on an update?</button>
           <button id="amlr-changelog-gotit" type="button" style="border:none;border-radius:8px;padding:8px 18px;font-size:13px;font-weight:700;background:#3559e0;color:#fff;cursor:pointer;">Got it</button>
         </div>
       </div>
@@ -453,12 +596,16 @@
       if (e.target === modal) closeChangelogModal();
     });
     modal.querySelector("#amlr-changelog-close")?.addEventListener("click", closeChangelogModal);
+    modal.querySelector("#amlr-changelog-missed-update")?.addEventListener("click", () => {
+      window.open(GITHUB_REPO_URL, "_blank", "noopener,noreferrer");
+    });
     modal.querySelector("#amlr-changelog-gotit")?.addEventListener("click", closeChangelogModal);
   }
 
   function checkAndShowChangelogOnUpdate() {
+    if (!isAllowedAmlrPage()) return;
     chrome.storage.local.get({ amlrLastSeenChangelogVersion: "" }, (data) => {
-      if (data.amlrLastSeenChangelogVersion !== EXTENSION_VERSION) {
+      if (data.amlrLastSeenChangelogVersion !== EXTENSION_VERSION && isAllowedAmlrPage()) {
         openChangelogModal();
       }
     });
@@ -504,6 +651,7 @@
   }
 
   async function openModPickerModal(enabledMods) {
+    if (!isAllowedAmlrPage()) return;
     closeModPickerModal();
     await fetchPlaceIconsBatch(enabledMods.map((m) => m.placeId));
 
@@ -643,7 +791,11 @@
   }
 
   function renderAmrlContinueSection() {
-    if (!isHomePage()) return;
+    if (!isHomePage()) {
+      const existingSection = document.getElementById("amlr-continue-section");
+      if (existingSection) existingSection.remove();
+      return;
+    }
 
     const anchor = findContinueSectionAnchor();
     if (!anchor || !anchor.parentElement) return;
@@ -671,7 +823,7 @@
 
       const cardsHtml =
         history.length === 0
-          ? `<div style="font-size:13px;color:#9aa5bd;padding:10px 0;">No recent AMRL mods played yet. Launch a mod with Play / Jogar and it will appear here.</div>`
+          ? `<div style="font-size:13px;color:#9aa5bd;padding:10px 0;">No recent AMRL mods played yet. Launch a mod with Play / Jogar on Forsaken and it will appear here.</div>`
           : history
               .map(
                 (item, idx) => `
@@ -771,6 +923,7 @@
   }
 
   async function refreshRemoteShop() {
+    if (!isAllowedAmlrPage()) return;
     let loadedFromDb = false;
 
     if (hasSupabaseConfig()) {
@@ -812,6 +965,8 @@
   }
 
   function openOverlay() {
+    if (!isAllowedAmlrPage()) return;
+
     const existing = document.getElementById("amlr-ext-panel");
     if (existing) {
       existing.style.display = "flex";
@@ -885,6 +1040,7 @@
   }
 
   function toggleOverlay() {
+    if (!isAllowedAmlrPage()) return;
     const existing = document.getElementById("amlr-ext-panel");
     if (!existing || existing.style.display === "none") {
       openOverlay();
@@ -893,115 +1049,13 @@
     }
   }
 
-  function isIgnoredSidebarLabel(text) {
-    const normalized = String(text || "")
-      .replace(/\bnew\b/gi, "")
-      .replace(/\d+/g, "")
-      .trim()
-      .toLowerCase();
-    return IGNORED_SIDEBAR_LABELS.has(normalized);
-  }
-
-  function findSidebarContainer() {
-    const candidates = [
-      document.querySelector(".left-nav"),
-      document.querySelector("#navigation"),
-      document.querySelector("nav[aria-label*='navigation' i]"),
-      document.querySelector("aside nav")
-    ].filter(Boolean);
-
-    for (const cand of candidates) {
-      if (cand.querySelector("a, button, li")) {
-        return cand;
-      }
-    }
-
-    const markers = ["avatar", "inventário", "inventory", "amizades", "friends", "perfil", "profile"];
-    const allElements = Array.from(document.querySelectorAll("nav, aside, ul, div"));
-    for (const el of allElements) {
-      if (el.closest("#amlr-ext-panel")) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 120 || rect.width > 420 || rect.height < 200) continue;
-      const textLower = (el.innerText || "").toLowerCase();
-      if (markers.some((m) => textLower.includes(m)) && el.querySelectorAll("a, button, li").length >= 4) {
-        return el;
-      }
-    }
-
-    return null;
-  }
-
-  function injectAmlrSidebarButton() {
-    if (document.getElementById("amlr-sidebar-btn")) return;
-
-    const sidebar = findSidebarContainer();
-    if (!sidebar) return;
-
-    const rawItems = Array.from(sidebar.querySelectorAll("li, a, button")).filter((item) => {
-      if (item.closest("#amlr-ext-panel") || item.id === "amlr-sidebar-btn") return false;
-      const parentLi = item.parentElement?.closest("li");
-      if (parentLi && sidebar.contains(parentLi) && item.tagName !== "LI") {
-        return false;
-      }
-      const label = item.innerText || item.getAttribute("aria-label") || "";
-      return !isIgnoredSidebarLabel(label);
-    });
-
-    if (rawItems.length === 0) return;
-
-    const lastItem = rawItems[rawItems.length - 1];
-    const isListItem = lastItem.tagName === "LI";
-
-    const btnEl = document.createElement("button");
-    btnEl.id = "amlr-sidebar-btn";
-    btnEl.type = "button";
-    btnEl.style.cssText = [
-      "display:flex",
-      "align-items:center",
-      "gap:12px",
-      "width:100%",
-      "padding:10px 12px",
-      "margin-top:4px",
-      "background:transparent",
-      "color:inherit",
-      "border:none",
-      "border-radius:8px",
-      "font-family:inherit",
-      "font-size:15px",
-      "font-weight:600",
-      "cursor:pointer",
-      "text-align:left",
-      "transition:background 0.15s ease"
-    ].join(";");
-
-    btnEl.innerHTML = `
-      <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:6px;background:#3559e0;color:#fff;font-size:12px;font-weight:700;flex-shrink:0;">A</span>
-      <span>AMLR</span>
-    `;
-
-    btnEl.addEventListener("mouseenter", () => {
-      btnEl.style.background = "rgba(255, 255, 255, 0.08)";
-    });
-    btnEl.addEventListener("mouseleave", () => {
-      btnEl.style.background = "transparent";
-    });
-    btnEl.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      toggleOverlay();
-    });
-
-    if (isListItem) {
-      const li = document.createElement("li");
-      li.style.cssText = "list-style:none;width:100%;";
-      li.appendChild(btnEl);
-      lastItem.insertAdjacentElement("afterend", li);
-    } else {
-      lastItem.insertAdjacentElement("afterend", btnEl);
-    }
-  }
-
   function injectModsButtonBesidePlay() {
+    if (!isForsakenPage()) {
+      const existingBtn = document.getElementById("amlr-open-mods-btn");
+      if (existingBtn) existingBtn.remove();
+      return;
+    }
+
     if (document.getElementById("amlr-open-mods-btn")) return;
 
     const playBtn =
@@ -1096,7 +1150,10 @@
             ...publishedMods.map((m) => m.placeId),
             ...remoteShopMods.map((m) => m.placeId)
           ];
-          await fetchPlaceIconsBatch(allCandidatePlaceIds);
+          await Promise.all([
+            fetchPlaceIconsBatch(allCandidatePlaceIds),
+            fetchEventsForPlacesBatch(allCandidatePlaceIds)
+          ]);
 
           body.innerHTML = "";
 
@@ -1122,14 +1179,15 @@
 
               card.innerHTML = `
                 <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
-                  <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+                  <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
                     ${renderModIconHtml(mod.placeId, 48)}
-                    <div style="min-width:0;">
+                    <div style="min-width:0;flex:1;">
                       <div style="font-size:15px;font-weight:600;">${escapeHtml(mod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(mod.version)}</span></div>
                       <div style="font-size:12px;color:#8b96ad;margin-top:2px;">by ${escapeHtml(mod.author || "Unknown")}</div>
                       <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(mod.description)}</div>
                       ${buildCreditsBadge(mod.credits)}
                       ${placeBadge}
+                      ${buildPlaceEventsHtml(mod.placeId)}
                     </div>
                   </div>
                   <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">
@@ -1222,15 +1280,16 @@
 
                 card.innerHTML = `
                   <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
-                    <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+                    <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
                       ${renderModIconHtml(shopMod.placeId, 48)}
-                      <div style="min-width:0;">
+                      <div style="min-width:0;flex:1;">
                         ${featuredBadge}
                         <div style="font-size:15px;font-weight:600;">${escapeHtml(shopMod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(shopMod.version)}</span></div>
                         <div style="font-size:12px;color:#93c5fd;margin-top:2px;">Dev: ${escapeHtml(shopMod.author)}</div>
                         <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(shopMod.description)}</div>
                         ${buildCreditsBadge(shopMod.credits)}
                         ${placeBadge}
+                        ${buildPlaceEventsHtml(shopMod.placeId)}
                       </div>
                     </div>
                     <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">
@@ -1397,29 +1456,36 @@
                 ownerHint.textContent = "";
                 return;
               }
-              ownerHint.textContent = "Checking place owner...";
-              const owner = await fetchPlaceOwner(val);
+              ownerHint.textContent = "Checking place owner & events...";
+              const [owner, events] = await Promise.all([
+                fetchPlaceOwner(val),
+                fetchEventsForPlace(val)
+              ]);
               const pubName =
                 currentUsername ||
                 publishBox.querySelector("#amlr-pub-author")?.value.trim() ||
                 "";
 
+              const eventSummary =
+                events.length > 0
+                  ? ` · 🎉 ${events.length} active/upcoming event${events.length > 1 ? "s" : ""}`
+                  : "";
+
               if (owner) {
                 const isMine = pubName && owner.toLowerCase() === pubName.toLowerCase();
                 if (!isMine) {
                   ownerHint.style.color = "#fcd34d";
-                  ownerHint.textContent = `Place owner: ${owner} (not yours — add credits below)`;
+                  ownerHint.textContent = `Place owner: ${owner} (not yours — add credits below)${eventSummary}`;
                   if (!creditsInput.value.trim()) {
                     creditsInput.placeholder = `Credit ${owner} (place creator)`;
                   }
                 } else {
                   ownerHint.style.color = "#6ee7b7";
-                  ownerHint.textContent = `Place owner: ${owner} (yours)`;
+                  ownerHint.textContent = `Place owner: ${owner} (yours)${eventSummary}`;
                 }
               } else {
                 ownerHint.style.color = "#9fb0cc";
-                ownerHint.textContent =
-                  "Could not verify place owner; add credits if this place isn't yours.";
+                ownerHint.textContent = `Could not verify place owner; add credits if this place isn't yours.${eventSummary}`;
               }
             };
 
@@ -1562,14 +1628,15 @@
   }
 
   function isPlayButton(target) {
+    if (!isForsakenPage()) return null;
+
     const btn = target.closest("button, a, [role='button']");
     if (
       !btn ||
       btn.closest(
         "#amlr-ext-panel, #amlr-continue-section, #amlr-mod-picker-modal, #amlr-changelog-modal"
       ) ||
-      btn.id === "amlr-open-mods-btn" ||
-      btn.id === "amlr-sidebar-btn"
+      btn.id === "amlr-open-mods-btn"
     ) {
       return null;
     }
@@ -1613,16 +1680,47 @@
     true
   );
 
+  function syncAmlrForCurrentRoute(routeChanged = false) {
+    if (!isAllowedAmlrPage()) {
+      cleanupInjectedAmlrUi();
+      return;
+    }
+
+    if (isForsakenPage()) {
+      injectModsButtonBesidePlay();
+    } else {
+      const existingModsBtn = document.getElementById("amlr-open-mods-btn");
+      if (existingModsBtn) existingModsBtn.remove();
+    }
+
+    if (isHomePage()) {
+      renderAmrlContinueSection();
+    } else {
+      const existingContinue = document.getElementById("amlr-continue-section");
+      if (existingContinue) existingContinue.remove();
+    }
+
+    if (routeChanged) {
+      if (isForsakenPage()) {
+        openOverlay();
+      } else {
+        const existingPanel = document.getElementById("amlr-ext-panel");
+        if (existingPanel) existingPanel.remove();
+      }
+      checkAndShowChangelogOnUpdate();
+    }
+  }
+
   const observer = new MutationObserver(() => {
-    injectAmlrSidebarButton();
-    injectModsButtonBesidePlay();
-    renderAmrlContinueSection();
+    const currentHref = window.location.href;
+    const routeChanged = currentHref !== lastCheckedHref;
+    if (routeChanged) {
+      lastCheckedHref = currentHref;
+    }
+    syncAmlrForCurrentRoute(routeChanged);
   });
   observer.observe(document.body, { childList: true, subtree: true });
 
-  injectAmlrSidebarButton();
-  injectModsButtonBesidePlay();
-  renderAmrlContinueSection();
-  openOverlay();
-  checkAndShowChangelogOnUpdate();
+  lastCheckedHref = window.location.href;
+  syncAmlrForCurrentRoute(true);
 })();
