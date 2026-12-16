@@ -1,10 +1,19 @@
 (() => {
-  const EXTENSION_VERSION = "1.2.0";
+  const EXTENSION_VERSION = "1.3.0";
   const GITHUB_REPO_URL = "https://github.com/Hector-scripter/AMRL-Forsaken-mod-loader/tree/main";
   const CHANGELOG_ENTRIES = [
     {
-      version: "1.2.0",
+      version: "1.3.0",
       date: "New Update",
+      highlights: [
+        "Mod Place Badges: Automatically fetches badges from each mod's target Place ID and displays them on mod cards with links to Roblox badge pages.",
+        "Favorite Mods: Bookmark your favorite mods with the heart button in My Mods or Mod Shop to pin them to the top.",
+        "Favorites Filter: Toggle 'Favorites Only' in My Mods to quickly view just your favorited mods."
+      ]
+    },
+    {
+      version: "1.2.0",
+      date: "Previous Update",
       highlights: [
         "Place Events on Mods: Automatically fetches active and upcoming Roblox events from each mod's target Place ID and displays them right on mod cards.",
         "Direct Event Links: Click any event badge on a mod card to view the official Roblox event page.",
@@ -42,6 +51,7 @@
   const DEFAULT_INSTALLED_MODS = [];
 
   let activeTab = "installed";
+  let showOnlyFavorites = false;
   let remoteShopMods = [];
   let cachedRobloxUsername = null;
   let editingModId = null;
@@ -49,6 +59,19 @@
   const placeDetailsCache = new Map();
   const placeIconCache = new Map();
   const placeEventsCache = new Map();
+  const placeBadgesCache = new Map();
+  const badgeIconCache = new Map();
+
+  const AMLR_BANNER = [
+    "  █████╗ ███╗   ███╗██╗     ██████╗ ",
+    " ██╔══██╗████╗ ████║██║     ██╔══██╗",
+    " ███████║██╔████╔██║██║     ██████╔╝",
+    " ██╔══██║██║╚██╔╝██║██║     ██╔══██╗",
+    " ██║  ██║██║ ╚═╝ ██║███████╗██║  ██║",
+    " ╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚═╝  ╚═╝"
+  ].join("\n");
+
+  console.log(`${AMLR_BANNER}\nAMLR started!`);
 
   function isHomePage() {
     const path = window.location.pathname.toLowerCase();
@@ -88,11 +111,15 @@
   }
 
   function getSupabaseHeaders(extra = {}) {
-    return {
-      apikey: SUPABASE_ANON_KEY.trim(),
-      Authorization: `Bearer ${SUPABASE_ANON_KEY.trim()}`,
+    const key = SUPABASE_ANON_KEY.trim();
+    const headers = {
+      apikey: key,
       ...extra
     };
+    if (key.startsWith("eyJ")) {
+      headers.Authorization = `Bearer ${key}`;
+    }
+    return headers;
   }
 
   function mapDbRowToMod(row, isRemote = true) {
@@ -240,6 +267,26 @@
   function saveFeaturedModIds(ids, callback) {
     chrome.storage.local.set({ amlrFeaturedModIds: ids }, () => {
       if (callback) callback();
+    });
+  }
+
+  function getFavoriteModIds(callback) {
+    chrome.storage.local.get({ amlrFavoriteModIds: [] }, (data) => {
+      callback(Array.isArray(data.amlrFavoriteModIds) ? data.amlrFavoriteModIds : []);
+    });
+  }
+
+  function toggleFavoriteMod(modId, callback) {
+    const cleanId = String(modId || "");
+    if (!cleanId) return;
+    getFavoriteModIds((favIds) => {
+      const exists = favIds.includes(cleanId);
+      const nextIds = exists
+        ? favIds.filter((id) => id !== cleanId)
+        : [...favIds, cleanId];
+      chrome.storage.local.set({ amlrFavoriteModIds: nextIds }, () => {
+        if (callback) callback(!exists, nextIds);
+      });
     });
   }
 
@@ -395,6 +442,128 @@
         });
       }
     }
+  }
+
+  async function fetchBadgeIconsBatch(badgeIds) {
+    const uniqueIds = Array.from(
+      new Set(
+        (badgeIds || [])
+          .map((id) => String(id || "").trim())
+          .filter((id) => /^\d+$/.test(id) && !badgeIconCache.has(id))
+      )
+    );
+
+    if (uniqueIds.length === 0) return;
+
+    for (let i = 0; i < uniqueIds.length; i += 100) {
+      const chunk = uniqueIds.slice(i, i + 100);
+      try {
+        const url = `https://thumbnails.roblox.com/v1/badges/icons?badgeIds=${chunk.join(",")}&size=150x150&format=Png&isCircular=false`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const json = await res.json();
+          const items = Array.isArray(json?.data) ? json.data : [];
+          const foundMap = new Map();
+          items.forEach((entry) => {
+            if (entry && typeof entry.targetId !== "undefined") {
+              foundMap.set(String(entry.targetId), entry.imageUrl || null);
+            }
+          });
+          chunk.forEach((id) => {
+            badgeIconCache.set(id, foundMap.get(id) || null);
+          });
+        }
+      } catch (_) {
+        chunk.forEach((id) => {
+          if (!badgeIconCache.has(id)) badgeIconCache.set(id, null);
+        });
+      }
+    }
+  }
+
+  async function fetchBadgesForPlace(placeId) {
+    const effectiveId = getEffectiveIconPlaceId(placeId);
+    if (!/^\d+$/.test(effectiveId)) return [];
+    if (placeBadgesCache.has(effectiveId)) return placeBadgesCache.get(effectiveId);
+
+    try {
+      const details = await fetchPlaceDetails(effectiveId);
+      const universeId = details?.universeId;
+      if (!universeId) {
+        placeBadgesCache.set(effectiveId, []);
+        return [];
+      }
+
+      const url = `https://badges.roblox.com/v1/universes/${encodeURIComponent(universeId)}/badges?limit=25&sortOrder=Asc`;
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) {
+        placeBadgesCache.set(effectiveId, []);
+        return [];
+      }
+
+      const json = await res.json();
+      const rawBadges = Array.isArray(json?.data) ? json.data : [];
+      const parsedBadges = rawBadges
+        .filter((b) => b && b.id && b.name)
+        .map((b) => ({
+          id: String(b.id),
+          name: String(b.name),
+          description: String(b.description || ""),
+          enabled: b.enabled !== false,
+          url: `https://www.roblox.com/badges/${encodeURIComponent(String(b.id))}`
+        }));
+
+      await fetchBadgeIconsBatch(parsedBadges.map((b) => b.id));
+      placeBadgesCache.set(effectiveId, parsedBadges);
+      return parsedBadges;
+    } catch (_) {
+      placeBadgesCache.set(effectiveId, []);
+      return [];
+    }
+  }
+
+  async function fetchBadgesForPlacesBatch(placeIds) {
+    const uniqueIds = Array.from(
+      new Set(
+        (placeIds || [])
+          .map((id) => getEffectiveIconPlaceId(id))
+          .filter((id) => /^\d+$/.test(id) && !placeBadgesCache.has(id))
+      )
+    );
+    if (uniqueIds.length === 0) return;
+    await Promise.all(uniqueIds.map((id) => fetchBadgesForPlace(id)));
+  }
+
+  function buildPlaceBadgesHtml(placeId) {
+    const effectiveId = getEffectiveIconPlaceId(placeId);
+    const badges = placeBadgesCache.get(effectiveId) || [];
+    if (badges.length === 0) return "";
+
+    const shown = badges.slice(0, 3);
+    const extraCount = badges.length - shown.length;
+
+    const itemsHtml = shown
+      .map((badge) => {
+        const iconUrl = badgeIconCache.get(badge.id);
+        const iconEl = iconUrl
+          ? `<img src="${escapeHtml(iconUrl)}" alt="${escapeHtml(badge.name)}" style="width:18px;height:18px;border-radius:4px;object-fit:cover;flex-shrink:0;" />`
+          : `<span style="font-size:12px;line-height:1;flex-shrink:0;">🏅</span>`;
+
+        return `
+          <a href="${escapeHtml(badge.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(badge.name)}${badge.description ? ` — ${escapeHtml(badge.description)}` : ""}" style="display:inline-flex;align-items:center;gap:6px;margin-top:5px;margin-right:5px;padding:4px 8px;border-radius:6px;background:#1a293a;border:1px solid #2b4c6e;color:#bae6fd;font-size:11px;font-weight:600;text-decoration:none;max-width:100%;">
+            ${iconEl}
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(badge.name)}</span>
+          </a>
+        `;
+      })
+      .join("");
+
+    const moreHtml =
+      extraCount > 0
+        ? `<div style="font-size:11px;color:#7dd3fc;margin-top:3px;">+${extraCount} more place badge${extraCount > 1 ? "s" : ""}</div>`
+        : "";
+
+    return `<div style="margin-top:4px;display:flex;flex-wrap:wrap;align-items:center;">${itemsHtml}${moreHtml}</div>`;
   }
 
   async function fetchEventsForPlace(placeId) {
@@ -760,7 +929,7 @@
     const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, a, span, div")).filter((el) => {
       if (
         el.closest(
-          "#amlr-ext-panel, #amlr-continue-section, #amlr-sidebar-btn, #amlr-mod-picker-modal, #amlr-changelog-modal"
+          "#amlr-ext-panel, #amlr-continue-section, #amlr-mod-picker-modal, #amlr-changelog-modal"
         )
       ) {
         return false;
@@ -1132,6 +1301,10 @@
     return `<div style="font-size:12px;color:#fcd34d;margin-top:4px;">Credits: ${escapeHtml(credits)}</div>`;
   }
 
+  function buildFavoriteButtonHtml(isFav) {
+    return `<button type="button" class="amlr-fav-btn" title="${isFav ? "Unfavorite mod" : "Favorite mod"}" style="border:1px solid ${isFav ? "#f43f5e" : "#374151"};border-radius:7px;padding:5px 10px;font-size:12px;font-weight:700;cursor:pointer;color:${isFav ? "#fda4af" : "#cbd5e1"};background:${isFav ? "#3b1725" : "#232836"};">${isFav ? "♥ Favorited" : "♡ Favorite"}</button>`;
+  }
+
   function renderPanelContent() {
     const body = document.getElementById("amlr-body");
     const targetInfo = document.getElementById("amlr-target-info");
@@ -1141,228 +1314,235 @@
 
     getInstalledMods((installedMods) => {
       getUserPublishedMods((publishedMods) => {
-        getFeaturedModIds(async (featuredIds) => {
-          const currentUsername = await detectRobloxUsername();
-          const canFeature = isFeatureAdmin(currentUsername);
+        getFeaturedModIds((featuredIds) => {
+          getFavoriteModIds(async (favoriteIds) => {
+            const currentUsername = await detectRobloxUsername();
+            const canFeature = isFeatureAdmin(currentUsername);
 
-          const allCandidatePlaceIds = [
-            ...installedMods.map((m) => m.placeId),
-            ...publishedMods.map((m) => m.placeId),
-            ...remoteShopMods.map((m) => m.placeId)
-          ];
-          await Promise.all([
-            fetchPlaceIconsBatch(allCandidatePlaceIds),
-            fetchEventsForPlacesBatch(allCandidatePlaceIds)
-          ]);
+            const allCandidatePlaceIds = [
+              ...installedMods.map((m) => m.placeId),
+              ...publishedMods.map((m) => m.placeId),
+              ...remoteShopMods.map((m) => m.placeId)
+            ];
+            await Promise.all([
+              fetchPlaceIconsBatch(allCandidatePlaceIds),
+              fetchEventsForPlacesBatch(allCandidatePlaceIds),
+              fetchBadgesForPlacesBatch(allCandidatePlaceIds)
+            ]);
 
-          body.innerHTML = "";
+            body.innerHTML = "";
 
-          const targetPlaceId = resolveTargetPlaceId(installedMods);
-          if (targetInfo) {
-            targetInfo.textContent = `Target Launch Place ID: ${targetPlaceId}`;
-          }
-
-          if (activeTab === "installed") {
-            if (installedMods.length === 0) {
-              body.innerHTML = `<div style="font-size:14px;color:#9aa5bd;text-align:center;padding:24px 0;">No mods installed. Open the Mod Shop tab to download or publish mods.</div>`;
-              return;
+            const targetPlaceId = resolveTargetPlaceId(installedMods);
+            if (targetInfo) {
+              targetInfo.textContent = `Target Launch Place ID: ${targetPlaceId}`;
             }
 
-            installedMods.forEach((mod, index) => {
-              const card = document.createElement("div");
-              card.style.cssText =
-                "background:#1e2330;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #2a3042;";
+            if (activeTab === "installed") {
+              if (installedMods.length === 0) {
+                body.innerHTML = `<div style="font-size:14px;color:#9aa5bd;text-align:center;padding:24px 0;">No mods installed. Open the Mod Shop tab to download or publish mods.</div>`;
+                return;
+              }
 
-              const placeBadge = mod.placeId
-                ? `<span style="display:inline-block;margin-top:6px;font-size:12px;background:#2a3550;color:#93c5fd;padding:3px 8px;border-radius:5px;">Place ID: ${escapeHtml(mod.placeId)}</span>`
-                : "";
+              const favCount = installedMods.filter((m) => favoriteIds.includes(String(m.id))).length;
 
-              card.innerHTML = `
-                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
-                  <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
-                    ${renderModIconHtml(mod.placeId, 48)}
-                    <div style="min-width:0;flex:1;">
-                      <div style="font-size:15px;font-weight:600;">${escapeHtml(mod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(mod.version)}</span></div>
-                      <div style="font-size:12px;color:#8b96ad;margin-top:2px;">by ${escapeHtml(mod.author || "Unknown")}</div>
-                      <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(mod.description)}</div>
-                      ${buildCreditsBadge(mod.credits)}
-                      ${placeBadge}
-                      ${buildPlaceEventsHtml(mod.placeId)}
-                    </div>
-                  </div>
-                  <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">
-                    <button class="amlr-toggle-btn" style="border:none;border-radius:7px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:${mod.enabled ? "#2e8a57" : "#8a363e"};">${mod.enabled ? "Enabled" : "Disabled"}</button>
-                    <button class="amlr-remove-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;color:#cbd5e1;background:#2c3244;">Remove</button>
-                  </div>
-                </div>
+              const filterBar = document.createElement("div");
+              filterBar.style.cssText =
+                "display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:8px;";
+              filterBar.innerHTML = `
+                <span style="font-size:12px;color:#9fb0cc;">${installedMods.length} installed · ${favCount} favorited</span>
+                <button id="amlr-filter-favs-btn" type="button" style="border:1px solid ${showOnlyFavorites ? "#f43f5e" : "#374151"};border-radius:7px;padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;color:${showOnlyFavorites ? "#fda4af" : "#cbd5e1"};background:${showOnlyFavorites ? "#3b1725" : "#1e2330"};">
+                  ${showOnlyFavorites ? "♥ Showing Favorites" : "♡ Favorites Only"}
+                </button>
               `;
-
-              card.querySelector(".amlr-toggle-btn").addEventListener("click", () => {
-                installedMods[index].enabled = !installedMods[index].enabled;
-                saveInstalledMods(installedMods, renderPanelContent);
+              filterBar.querySelector("#amlr-filter-favs-btn").addEventListener("click", () => {
+                showOnlyFavorites = !showOnlyFavorites;
+                renderPanelContent();
               });
+              body.appendChild(filterBar);
 
-              card.querySelector(".amlr-remove-btn").addEventListener("click", () => {
-                installedMods.splice(index, 1);
-                saveInstalledMods(installedMods, renderPanelContent);
-              });
+              const sortedInstalled = installedMods
+                .map((mod, originalIndex) => ({
+                  mod,
+                  originalIndex,
+                  isFav: favoriteIds.includes(String(mod.id))
+                }))
+                .filter((entry) => !showOnlyFavorites || entry.isFav)
+                .sort((a, b) => {
+                  if (a.isFav === b.isFav) return a.originalIndex - b.originalIndex;
+                  return a.isFav ? -1 : 1;
+                });
 
-              body.appendChild(card);
-            });
-          } else {
-            const mergedMap = new Map();
-            remoteShopMods.forEach((rMod) => {
-              mergedMap.set(rMod.id, {
-                ...rMod,
-                isLocalPublished: false,
-                featured: Boolean(rMod.featured) || featuredIds.includes(rMod.id)
-              });
-            });
-            publishedMods.forEach((m) => {
-              const existing = mergedMap.get(m.id);
-              mergedMap.set(m.id, {
-                ...(existing || {}),
-                ...m,
-                isLocalPublished: true,
-                featured: Boolean(m.featured) || Boolean(existing?.featured) || featuredIds.includes(m.id)
-              });
-            });
+              if (sortedInstalled.length === 0) {
+                const emptyFav = document.createElement("div");
+                emptyFav.style.cssText =
+                  "font-size:13px;color:#9aa5bd;text-align:center;padding:20px 0;";
+                emptyFav.textContent =
+                  "No favorited mods yet. Click ♡ Favorite on any mod to pin it here.";
+                body.appendChild(emptyFav);
+                return;
+              }
 
-            const combinedShop = Array.from(mergedMap.values()).sort((a, b) => {
-              if (a.featured === b.featured) return 0;
-              return a.featured ? -1 : 1;
-            });
-
-            if (combinedShop.length === 0) {
-              const emptyMsg = document.createElement("div");
-              emptyMsg.style.cssText =
-                "font-size:13px;color:#9aa5bd;text-align:center;padding:12px 0 14px;";
-              emptyMsg.textContent = "No mods published yet. Publish your own mod below!";
-              body.appendChild(emptyMsg);
-            } else {
-              combinedShop.forEach((shopMod) => {
-                const alreadyInstalled = installedMods.some((m) => m.id === shopMod.id);
-                const matchesUser =
-                  currentUsername &&
-                  shopMod.author &&
-                  shopMod.author.toLowerCase() === currentUsername.toLowerCase();
-                const canEditOrUnpublish =
-                  Boolean(matchesUser) ||
-                  Boolean(
-                    shopMod.isLocalPublished &&
-                      (!shopMod.author || shopMod.author === "Anonymous" || !currentUsername)
-                  );
-
+              sortedInstalled.forEach(({ mod, originalIndex, isFav }) => {
                 const card = document.createElement("div");
-                card.style.cssText = shopMod.featured
-                  ? "background:#232638;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #eab308;box-shadow:0 0 12px rgba(234,179,8,0.15);"
+                card.style.cssText = isFav
+                  ? "background:#222436;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #9f1239;"
                   : "background:#1e2330;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #2a3042;";
 
-                const featuredBadge = shopMod.featured
-                  ? `<span style="display:inline-block;margin-bottom:5px;font-size:11px;font-weight:700;letter-spacing:0.4px;background:#422006;color:#facc15;border:1px solid #ca8a04;padding:2px 8px;border-radius:5px;">★ FEATURED</span>`
-                  : "";
-
-                const placeBadge = shopMod.placeId
-                  ? `<span style="display:inline-block;margin-top:6px;font-size:12px;background:#2a3550;color:#93c5fd;padding:3px 8px;border-radius:5px;">Redirects to Place: ${escapeHtml(shopMod.placeId)}</span>`
-                  : "";
-
-                const featureBtnHtml = canFeature
-                  ? `<button class="amlr-feature-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:${shopMod.featured ? "#1f2937" : "#facc15"};background:${shopMod.featured ? "#facc15" : "#3a3118"};">${shopMod.featured ? "Unfeature" : "★ Feature"}</button>`
-                  : "";
-
-                const editBtnHtml = canEditOrUnpublish
-                  ? `<button class="amlr-edit-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:#e0e7ff;background:#313b5c;">Edit</button>`
-                  : "";
-
-                const deleteShopBtnHtml = shopMod.isLocalPublished
-                  ? `<button class="amlr-unpublish-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;color:#fca5a5;background:#3a2329;">Unpublish</button>`
+                const placeBadge = mod.placeId
+                  ? `<span style="display:inline-block;margin-top:6px;font-size:12px;background:#2a3550;color:#93c5fd;padding:3px 8px;border-radius:5px;">Place ID: ${escapeHtml(mod.placeId)}</span>`
                   : "";
 
                 card.innerHTML = `
                   <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
                     <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
-                      ${renderModIconHtml(shopMod.placeId, 48)}
+                      ${renderModIconHtml(mod.placeId, 48)}
                       <div style="min-width:0;flex:1;">
-                        ${featuredBadge}
-                        <div style="font-size:15px;font-weight:600;">${escapeHtml(shopMod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(shopMod.version)}</span></div>
-                        <div style="font-size:12px;color:#93c5fd;margin-top:2px;">Dev: ${escapeHtml(shopMod.author)}</div>
-                        <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(shopMod.description)}</div>
-                        ${buildCreditsBadge(shopMod.credits)}
+                        <div style="font-size:15px;font-weight:600;">${escapeHtml(mod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(mod.version)}</span></div>
+                        <div style="font-size:12px;color:#8b96ad;margin-top:2px;">by ${escapeHtml(mod.author || "Unknown")}</div>
+                        <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(mod.description)}</div>
+                        ${buildCreditsBadge(mod.credits)}
                         ${placeBadge}
-                        ${buildPlaceEventsHtml(shopMod.placeId)}
+                        ${buildPlaceBadgesHtml(mod.placeId)}
+                        ${buildPlaceEventsHtml(mod.placeId)}
                       </div>
                     </div>
                     <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">
-                      <button class="amlr-install-btn" ${alreadyInstalled ? "disabled" : ""} style="border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:${alreadyInstalled ? "default" : "pointer"};color:#fff;background:${alreadyInstalled ? "#3b4254" : "#2563eb"};">
-                        ${alreadyInstalled ? "Installed" : "Download"}
-                      </button>
-                      ${featureBtnHtml}
-                      ${editBtnHtml}
-                      ${deleteShopBtnHtml}
+                      <button class="amlr-toggle-btn" style="border:none;border-radius:7px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:${mod.enabled ? "#2e8a57" : "#8a363e"};">${mod.enabled ? "Enabled" : "Disabled"}</button>
+                      ${buildFavoriteButtonHtml(isFav)}
+                      <button class="amlr-remove-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;color:#cbd5e1;background:#2c3244;">Remove</button>
                     </div>
                   </div>
                 `;
 
-                if (!alreadyInstalled) {
-                  card.querySelector(".amlr-install-btn").addEventListener("click", () => {
-                    installedMods.push({
-                      id: shopMod.id,
-                      name: shopMod.name,
-                      version: shopMod.version,
-                      author: shopMod.author,
-                      credits: shopMod.credits || "",
-                      description: shopMod.description,
-                      placeId: shopMod.placeId || "",
-                      enabled: true
-                    });
-                    saveInstalledMods(installedMods, () => {
-                      activeTab = "installed";
-                      renderPanelContent();
-                    });
-                  });
-                }
+                card.querySelector(".amlr-toggle-btn").addEventListener("click", () => {
+                  installedMods[originalIndex].enabled = !installedMods[originalIndex].enabled;
+                  saveInstalledMods(installedMods, renderPanelContent);
+                });
 
-                if (canFeature) {
-                  card.querySelector(".amlr-feature-btn").addEventListener("click", async () => {
-                    const currentlyFeatured = shopMod.featured;
-                    const nextFeatured = !currentlyFeatured;
-                    const nextFeaturedIds = nextFeatured
-                      ? Array.from(new Set([...featuredIds, shopMod.id]))
-                      : featuredIds.filter((id) => id !== shopMod.id);
-
-                    const updatedPublished = publishedMods.map((m) =>
-                      m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
-                    );
-                    remoteShopMods = remoteShopMods.map((m) =>
-                      m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
-                    );
-
-                    try {
-                      await updateSupabaseMod(shopMod.id, { featured: nextFeatured });
-                    } catch (err) {
-                      console.error("AMLR Supabase feature update failed:", err);
+                card.querySelector(".amlr-fav-btn").addEventListener("click", () => {
+                  toggleFavoriteMod(mod.id, (nowFav) => {
+                    const statusEl = document.getElementById("amlr-launch-status");
+                    if (statusEl) {
+                      statusEl.textContent = nowFav
+                        ? `Added "${mod.name}" to favorites!`
+                        : `Removed "${mod.name}" from favorites.`;
                     }
-
-                    saveFeaturedModIds(nextFeaturedIds, () => {
-                      saveUserPublishedMods(updatedPublished, () => {
-                        const statusEl = document.getElementById("amlr-launch-status");
-                        if (statusEl) {
-                          statusEl.textContent = nextFeatured
-                            ? `Featured "${shopMod.name}"!`
-                            : `Removed "${shopMod.name}" from Featured.`;
-                        }
-                        renderPanelContent();
-                        refreshRemoteShop();
-                      });
-                    });
+                    renderPanelContent();
                   });
-                }
+                });
 
-                if (canEditOrUnpublish) {
-                  card.querySelector(".amlr-edit-btn").addEventListener("click", () => {
-                    editingModId = shopMod.id;
-                    if (!publishedMods.some((m) => m.id === shopMod.id)) {
-                      publishedMods.push({
+                card.querySelector(".amlr-remove-btn").addEventListener("click", () => {
+                  installedMods.splice(originalIndex, 1);
+                  saveInstalledMods(installedMods, renderPanelContent);
+                });
+
+                body.appendChild(card);
+              });
+            } else {
+              const mergedMap = new Map();
+              remoteShopMods.forEach((rMod) => {
+                mergedMap.set(rMod.id, {
+                  ...rMod,
+                  isLocalPublished: false,
+                  featured: Boolean(rMod.featured) || featuredIds.includes(rMod.id),
+                  isFav: favoriteIds.includes(String(rMod.id))
+                });
+              });
+              publishedMods.forEach((m) => {
+                const existing = mergedMap.get(m.id);
+                mergedMap.set(m.id, {
+                  ...(existing || {}),
+                  ...m,
+                  isLocalPublished: true,
+                  featured:
+                    Boolean(m.featured) || Boolean(existing?.featured) || featuredIds.includes(m.id),
+                  isFav: favoriteIds.includes(String(m.id))
+                });
+              });
+
+              const combinedShop = Array.from(mergedMap.values()).sort((a, b) => {
+                if (a.featured !== b.featured) return a.featured ? -1 : 1;
+                if (a.isFav !== b.isFav) return a.isFav ? -1 : 1;
+                return 0;
+              });
+
+              if (combinedShop.length === 0) {
+                const emptyMsg = document.createElement("div");
+                emptyMsg.style.cssText =
+                  "font-size:13px;color:#9aa5bd;text-align:center;padding:12px 0 14px;";
+                emptyMsg.textContent = "No mods published yet. Publish your own mod below!";
+                body.appendChild(emptyMsg);
+              } else {
+                combinedShop.forEach((shopMod) => {
+                  const alreadyInstalled = installedMods.some((m) => m.id === shopMod.id);
+                  const matchesUser =
+                    currentUsername &&
+                    shopMod.author &&
+                    shopMod.author.toLowerCase() === currentUsername.toLowerCase();
+                  const canEditOrUnpublish =
+                    Boolean(matchesUser) ||
+                    Boolean(
+                      shopMod.isLocalPublished &&
+                        (!shopMod.author || shopMod.author === "Anonymous" || !currentUsername)
+                    );
+
+                  const card = document.createElement("div");
+                  card.style.cssText = shopMod.featured
+                    ? "background:#232638;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #eab308;box-shadow:0 0 12px rgba(234,179,8,0.15);"
+                    : shopMod.isFav
+                      ? "background:#222436;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #9f1239;"
+                      : "background:#1e2330;padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid #2a3042;";
+
+                  const featuredBadge = shopMod.featured
+                    ? `<span style="display:inline-block;margin-bottom:5px;font-size:11px;font-weight:700;letter-spacing:0.4px;background:#422006;color:#facc15;border:1px solid #ca8a04;padding:2px 8px;border-radius:5px;">★ FEATURED</span>`
+                    : "";
+
+                  const placeBadge = shopMod.placeId
+                    ? `<span style="display:inline-block;margin-top:6px;font-size:12px;background:#2a3550;color:#93c5fd;padding:3px 8px;border-radius:5px;">Redirects to Place: ${escapeHtml(shopMod.placeId)}</span>`
+                    : "";
+
+                  const featureBtnHtml = canFeature
+                    ? `<button class="amlr-feature-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:${shopMod.featured ? "#1f2937" : "#facc15"};background:${shopMod.featured ? "#facc15" : "#3a3118"};">${shopMod.featured ? "Unfeature" : "★ Feature"}</button>`
+                    : "";
+
+                  const editBtnHtml = canEditOrUnpublish
+                    ? `<button class="amlr-edit-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;color:#e0e7ff;background:#313b5c;">Edit</button>`
+                    : "";
+
+                  const deleteShopBtnHtml = shopMod.isLocalPublished
+                    ? `<button class="amlr-unpublish-btn" style="border:none;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;color:#fca5a5;background:#3a2329;">Unpublish</button>`
+                    : "";
+
+                  card.innerHTML = `
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+                      <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
+                        ${renderModIconHtml(shopMod.placeId, 48)}
+                        <div style="min-width:0;flex:1;">
+                          ${featuredBadge}
+                          <div style="font-size:15px;font-weight:600;">${escapeHtml(shopMod.name)} <span style="color:#8b96ad;font-weight:400;">v${escapeHtml(shopMod.version)}</span></div>
+                          <div style="font-size:12px;color:#93c5fd;margin-top:2px;">Dev: ${escapeHtml(shopMod.author)}</div>
+                          <div style="font-size:13px;color:#a5b0c6;margin-top:4px;line-height:1.35;">${escapeHtml(shopMod.description)}</div>
+                          ${buildCreditsBadge(shopMod.credits)}
+                          ${placeBadge}
+                          ${buildPlaceBadgesHtml(shopMod.placeId)}
+                          ${buildPlaceEventsHtml(shopMod.placeId)}
+                        </div>
+                      </div>
+                      <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">
+                        <button class="amlr-install-btn" ${alreadyInstalled ? "disabled" : ""} style="border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:${alreadyInstalled ? "default" : "pointer"};color:#fff;background:${alreadyInstalled ? "#3b4254" : "#2563eb"};">
+                          ${alreadyInstalled ? "Installed" : "Download"}
+                        </button>
+                        ${buildFavoriteButtonHtml(shopMod.isFav)}
+                        ${featureBtnHtml}
+                        ${editBtnHtml}
+                        ${deleteShopBtnHtml}
+                      </div>
+                    </div>
+                  `;
+
+                  if (!alreadyInstalled) {
+                    card.querySelector(".amlr-install-btn").addEventListener("click", () => {
+                      installedMods.push({
                         id: shopMod.id,
                         name: shopMod.name,
                         version: shopMod.version,
@@ -1370,258 +1550,333 @@
                         credits: shopMod.credits || "",
                         description: shopMod.description,
                         placeId: shopMod.placeId || "",
-                        featured: Boolean(shopMod.featured)
+                        enabled: true
                       });
-                      saveUserPublishedMods(publishedMods);
-                    }
-                    renderPanelContent();
-                    const formEl = document.getElementById("amlr-publish-form");
-                    if (formEl) {
-                      formEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                    }
-                  });
-                }
+                      saveInstalledMods(installedMods, () => {
+                        activeTab = "installed";
+                        renderPanelContent();
+                      });
+                    });
+                  }
 
-                if (shopMod.isLocalPublished) {
-                  card.querySelector(".amlr-unpublish-btn").addEventListener("click", () => {
-                    if (editingModId === shopMod.id) {
-                      editingModId = null;
-                    }
-                    const updatedPublished = publishedMods.filter((m) => m.id !== shopMod.id);
-                    const nextFeaturedIds = featuredIds.filter((id) => id !== shopMod.id);
-                    saveFeaturedModIds(nextFeaturedIds, () => {
-                      saveUserPublishedMods(updatedPublished, renderPanelContent);
+                  card.querySelector(".amlr-fav-btn").addEventListener("click", () => {
+                    toggleFavoriteMod(shopMod.id, (nowFav) => {
+                      const statusEl = document.getElementById("amlr-launch-status");
+                      if (statusEl) {
+                        statusEl.textContent = nowFav
+                          ? `Added "${shopMod.name}" to favorites!`
+                          : `Removed "${shopMod.name}" from favorites.`;
+                      }
+                      renderPanelContent();
                     });
                   });
-                }
 
-                body.appendChild(card);
-              });
-            }
+                  if (canFeature) {
+                    card.querySelector(".amlr-feature-btn").addEventListener("click", async () => {
+                      const currentlyFeatured = shopMod.featured;
+                      const nextFeatured = !currentlyFeatured;
+                      const nextFeaturedIds = nextFeatured
+                        ? Array.from(new Set([...featuredIds, shopMod.id]))
+                        : featuredIds.filter((id) => id !== shopMod.id);
 
-            const modBeingEdited = editingModId
-              ? publishedMods.find((m) => m.id === editingModId) ||
-                remoteShopMods.find((m) => m.id === editingModId) ||
-                null
-              : null;
-            if (editingModId && !modBeingEdited) {
-              editingModId = null;
-            }
+                      const updatedPublished = publishedMods.map((m) =>
+                        m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
+                      );
+                      remoteShopMods = remoteShopMods.map((m) =>
+                        m.id === shopMod.id ? { ...m, featured: nextFeatured } : m
+                      );
 
-            const publishBox = document.createElement("div");
-            publishBox.id = "amlr-publish-form";
-            publishBox.style.cssText = modBeingEdited
-              ? "background:#1c2233;padding:12px;border-radius:10px;border:1px solid #60a5fa;margin-top:8px;"
-              : "background:#191d28;padding:12px;border-radius:10px;border:1px dashed #374151;margin-top:8px;";
+                      try {
+                        await updateSupabaseMod(shopMod.id, { featured: nextFeatured });
+                      } catch (err) {
+                        console.error("AMLR Supabase feature update failed:", err);
+                      }
 
-            const adminBadge = canFeature
-              ? ` <span style="font-size:11px;background:#422006;color:#facc15;padding:1px 6px;border-radius:4px;margin-left:4px;">★ Feature Admin</span>`
-              : "";
+                      saveFeaturedModIds(nextFeaturedIds, () => {
+                        saveUserPublishedMods(updatedPublished, () => {
+                          const statusEl = document.getElementById("amlr-launch-status");
+                          if (statusEl) {
+                            statusEl.textContent = nextFeatured
+                              ? `Featured "${shopMod.name}"!`
+                              : `Removed "${shopMod.name}" from Featured.`;
+                          }
+                          renderPanelContent();
+                          refreshRemoteShop();
+                        });
+                      });
+                    });
+                  }
 
-            const devDisplay = currentUsername
-              ? `<div style="font-size:12px;color:#6ee7b7;margin-bottom:8px;">Dev (Roblox Username): <strong>${escapeHtml(currentUsername)}</strong>${adminBadge}</div>`
-              : `<input id="amlr-pub-author" value="${escapeHtml(modBeingEdited ? modBeingEdited.author : "")}" placeholder="Your Roblox Username (not logged in)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />`;
+                  if (canEditOrUnpublish) {
+                    card.querySelector(".amlr-edit-btn").addEventListener("click", () => {
+                      editingModId = shopMod.id;
+                      if (!publishedMods.some((m) => m.id === shopMod.id)) {
+                        publishedMods.push({
+                          id: shopMod.id,
+                          name: shopMod.name,
+                          version: shopMod.version,
+                          author: shopMod.author,
+                          credits: shopMod.credits || "",
+                          description: shopMod.description,
+                          placeId: shopMod.placeId || "",
+                          featured: Boolean(shopMod.featured)
+                        });
+                        saveUserPublishedMods(publishedMods);
+                      }
+                      renderPanelContent();
+                      const formEl = document.getElementById("amlr-publish-form");
+                      if (formEl) {
+                        formEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                      }
+                    });
+                  }
 
-            const cancelEditBtnHtml = modBeingEdited
-              ? `<button id="amlr-cancel-edit-btn" style="border:none;border-radius:8px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#fca5a5;background:#3a2329;">Cancel</button>`
-              : "";
+                  if (shopMod.isLocalPublished) {
+                    card.querySelector(".amlr-unpublish-btn").addEventListener("click", () => {
+                      if (editingModId === shopMod.id) {
+                        editingModId = null;
+                      }
+                      const updatedPublished = publishedMods.filter((m) => m.id !== shopMod.id);
+                      const nextFeaturedIds = featuredIds.filter((id) => id !== shopMod.id);
+                      saveFeaturedModIds(nextFeaturedIds, () => {
+                        saveUserPublishedMods(updatedPublished, renderPanelContent);
+                      });
+                    });
+                  }
 
-            publishBox.innerHTML = `
-              <div style="font-size:14px;font-weight:600;margin-bottom:6px;">
-                ${modBeingEdited ? `Editing Mod: ${escapeHtml(modBeingEdited.name)}` : "Publish a Mod to Shop"}
-              </div>
-              ${devDisplay}
-              <input id="amlr-pub-name" value="${escapeHtml(modBeingEdited ? modBeingEdited.name : "")}" placeholder="Mod Name (e.g. Forsaken Hardcore)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
-              <input id="amlr-pub-version" value="${escapeHtml(modBeingEdited ? modBeingEdited.version : "1.0")}" placeholder="Version (e.g. 1.0)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
-              <input id="amlr-pub-place" value="${escapeHtml(modBeingEdited ? modBeingEdited.placeId : "")}" placeholder="Target Place ID (optional, numbers only)" style="width:100%;box-sizing:border-box;margin-bottom:4px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
-              <div id="amlr-place-owner-hint" style="font-size:11px;color:#9fb0cc;margin-bottom:8px;"></div>
-              <input id="amlr-pub-credits" value="${escapeHtml(modBeingEdited ? modBeingEdited.credits : "")}" placeholder="Mod Credits (optional — credit place creator if not yours)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
-              <input id="amlr-pub-desc" value="${escapeHtml(modBeingEdited ? modBeingEdited.description : "")}" placeholder="Mod description" style="width:100%;box-sizing:border-box;margin-bottom:10px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
-              <div style="display:flex;gap:8px;">
-                <button id="amlr-publish-btn" style="flex:1;border:none;border-radius:8px;padding:9px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:${modBeingEdited ? "#2563eb" : "#2e8a57"};">
-                  ${modBeingEdited ? "Save Changes" : "Publish to Shop"}
-                </button>
-                ${cancelEditBtnHtml}
-                <button id="amlr-copy-json-btn" title="Copy JSON to share in remote catalog" style="border:none;border-radius:8px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#e2e8f0;background:#2c3244;">Copy JSON</button>
-              </div>
-            `;
-
-            const placeInput = publishBox.querySelector("#amlr-pub-place");
-            const creditsInput = publishBox.querySelector("#amlr-pub-credits");
-            const ownerHint = publishBox.querySelector("#amlr-place-owner-hint");
-
-            const checkPlaceOwnerHint = async () => {
-              const val = placeInput.value.trim();
-              if (!/^\d+$/.test(val)) {
-                ownerHint.textContent = "";
-                return;
+                  body.appendChild(card);
+                });
               }
-              ownerHint.textContent = "Checking place owner & events...";
-              const [owner, events] = await Promise.all([
-                fetchPlaceOwner(val),
-                fetchEventsForPlace(val)
-              ]);
-              const pubName =
-                currentUsername ||
-                publishBox.querySelector("#amlr-pub-author")?.value.trim() ||
-                "";
 
-              const eventSummary =
-                events.length > 0
-                  ? ` · 🎉 ${events.length} active/upcoming event${events.length > 1 ? "s" : ""}`
-                  : "";
+              const modBeingEdited = editingModId
+                ? publishedMods.find((m) => m.id === editingModId) ||
+                  remoteShopMods.find((m) => m.id === editingModId) ||
+                  null
+                : null;
+              if (editingModId && !modBeingEdited) {
+                editingModId = null;
+              }
 
-              if (owner) {
-                const isMine = pubName && owner.toLowerCase() === pubName.toLowerCase();
-                if (!isMine) {
-                  ownerHint.style.color = "#fcd34d";
-                  ownerHint.textContent = `Place owner: ${owner} (not yours — add credits below)${eventSummary}`;
-                  if (!creditsInput.value.trim()) {
-                    creditsInput.placeholder = `Credit ${owner} (place creator)`;
+              const publishBox = document.createElement("div");
+              publishBox.id = "amlr-publish-form";
+              publishBox.style.cssText = modBeingEdited
+                ? "background:#1c2233;padding:12px;border-radius:10px;border:1px solid #60a5fa;margin-top:8px;"
+                : "background:#191d28;padding:12px;border-radius:10px;border:1px dashed #374151;margin-top:8px;";
+
+              const adminBadge = canFeature
+                ? ` <span style="font-size:11px;background:#422006;color:#facc15;padding:1px 6px;border-radius:4px;margin-left:4px;">★ Feature Admin</span>`
+                : "";
+
+              const devDisplay = currentUsername
+                ? `<div style="font-size:12px;color:#6ee7b7;margin-bottom:8px;">Dev (Roblox Username): <strong>${escapeHtml(currentUsername)}</strong>${adminBadge}</div>`
+                : `<input id="amlr-pub-author" value="${escapeHtml(modBeingEdited ? modBeingEdited.author : "")}" placeholder="Your Roblox Username (not logged in)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />`;
+
+              const cancelEditBtnHtml = modBeingEdited
+                ? `<button id="amlr-cancel-edit-btn" style="border:none;border-radius:8px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#fca5a5;background:#3a2329;">Cancel</button>`
+                : "";
+
+              publishBox.innerHTML = `
+                <div style="font-size:14px;font-weight:600;margin-bottom:6px;">
+                  ${modBeingEdited ? `Editing Mod: ${escapeHtml(modBeingEdited.name)}` : "Publish a Mod to Shop"}
+                </div>
+                ${devDisplay}
+                <input id="amlr-pub-name" value="${escapeHtml(modBeingEdited ? modBeingEdited.name : "")}" placeholder="Mod Name (e.g. Forsaken Hardcore)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
+                <input id="amlr-pub-version" value="${escapeHtml(modBeingEdited ? modBeingEdited.version : "1.0")}" placeholder="Version (e.g. 1.0)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
+                <input id="amlr-pub-place" value="${escapeHtml(modBeingEdited ? modBeingEdited.placeId : "")}" placeholder="Target Place ID (optional, numbers only)" style="width:100%;box-sizing:border-box;margin-bottom:4px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
+                <div id="amlr-place-owner-hint" style="font-size:11px;color:#9fb0cc;margin-bottom:8px;"></div>
+                <input id="amlr-pub-credits" value="${escapeHtml(modBeingEdited ? modBeingEdited.credits : "")}" placeholder="Mod Credits (optional — credit place creator if not yours)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
+                <input id="amlr-pub-desc" value="${escapeHtml(modBeingEdited ? modBeingEdited.description : "")}" placeholder="Mod description" style="width:100%;box-sizing:border-box;margin-bottom:10px;padding:8px;border-radius:6px;border:1px solid #374151;background:#11141c;color:#fff;font-size:13px;" />
+                <div style="display:flex;gap:8px;">
+                  <button id="amlr-publish-btn" style="flex:1;border:none;border-radius:8px;padding:9px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:${modBeingEdited ? "#2563eb" : "#2e8a57"};">
+                    ${modBeingEdited ? "Save Changes" : "Publish to Shop"}
+                  </button>
+                  ${cancelEditBtnHtml}
+                  <button id="amlr-copy-json-btn" title="Copy JSON to share in remote catalog" style="border:none;border-radius:8px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;color:#e2e8f0;background:#2c3244;">Copy JSON</button>
+                </div>
+              `;
+
+              const placeInput = publishBox.querySelector("#amlr-pub-place");
+              const creditsInput = publishBox.querySelector("#amlr-pub-credits");
+              const ownerHint = publishBox.querySelector("#amlr-place-owner-hint");
+
+              const checkPlaceOwnerHint = async () => {
+                const val = placeInput.value.trim();
+                if (!/^\d+$/.test(val)) {
+                  ownerHint.textContent = "";
+                  return;
+                }
+                ownerHint.textContent = "Checking place owner, badges & events...";
+                const [owner, events, badges] = await Promise.all([
+                  fetchPlaceOwner(val),
+                  fetchEventsForPlace(val),
+                  fetchBadgesForPlace(val)
+                ]);
+                const pubName =
+                  currentUsername ||
+                  publishBox.querySelector("#amlr-pub-author")?.value.trim() ||
+                  "";
+
+                const metaParts = [];
+                if (badges.length > 0) {
+                  metaParts.push(`🏅 ${badges.length} badge${badges.length > 1 ? "s" : ""}`);
+                }
+                if (events.length > 0) {
+                  metaParts.push(`🎉 ${events.length} event${events.length > 1 ? "s" : ""}`);
+                }
+                const extraSummary = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
+
+                if (owner) {
+                  const isMine = pubName && owner.toLowerCase() === pubName.toLowerCase();
+                  if (!isMine) {
+                    ownerHint.style.color = "#fcd34d";
+                    ownerHint.textContent = `Place owner: ${owner} (not yours — add credits below)${extraSummary}`;
+                    if (!creditsInput.value.trim()) {
+                      creditsInput.placeholder = `Credit ${owner} (place creator)`;
+                    }
+                  } else {
+                    ownerHint.style.color = "#6ee7b7";
+                    ownerHint.textContent = `Place owner: ${owner} (yours)${extraSummary}`;
                   }
                 } else {
-                  ownerHint.style.color = "#6ee7b7";
-                  ownerHint.textContent = `Place owner: ${owner} (yours)${eventSummary}`;
+                  ownerHint.style.color = "#9fb0cc";
+                  ownerHint.textContent = `Could not verify place owner; add credits if this place isn't yours.${extraSummary}`;
                 }
-              } else {
-                ownerHint.style.color = "#9fb0cc";
-                ownerHint.textContent = `Could not verify place owner; add credits if this place isn't yours.${eventSummary}`;
-              }
-            };
-
-            placeInput.addEventListener("input", checkPlaceOwnerHint);
-            if (modBeingEdited && modBeingEdited.placeId) {
-              checkPlaceOwnerHint();
-            }
-
-            if (modBeingEdited) {
-              publishBox.querySelector("#amlr-cancel-edit-btn").addEventListener("click", () => {
-                editingModId = null;
-                renderPanelContent();
-              });
-            }
-
-            const buildModFromInputs = async () => {
-              const nameVal = publishBox.querySelector("#amlr-pub-name").value.trim();
-              const versionVal = publishBox.querySelector("#amlr-pub-version").value.trim() || "1.0";
-              const placeVal = placeInput.value.trim();
-              const descVal = publishBox.querySelector("#amlr-pub-desc").value.trim();
-              const fallbackAuthorInput = publishBox.querySelector("#amlr-pub-author");
-              const authorVal =
-                currentUsername ||
-                (fallbackAuthorInput ? fallbackAuthorInput.value.trim() : "") ||
-                (modBeingEdited ? modBeingEdited.author : "") ||
-                "Anonymous";
-
-              if (!nameVal) return null;
-
-              let creditsVal = creditsInput.value.trim();
-              if (!creditsVal && /^\d+$/.test(placeVal)) {
-                const owner = await fetchPlaceOwner(placeVal);
-                if (owner && owner.toLowerCase() !== authorVal.toLowerCase()) {
-                  creditsVal = `Place by ${owner}`;
-                }
-              }
-
-              const existingId = modBeingEdited
-                ? modBeingEdited.id
-                : "mod-" + nameVal.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Date.now();
-
-              const isFeatured = modBeingEdited
-                ? Boolean(modBeingEdited.featured) || featuredIds.includes(existingId)
-                : false;
-
-              return {
-                id: existingId,
-                name: nameVal,
-                version: versionVal,
-                author: authorVal,
-                credits: creditsVal,
-                description: descVal || "Community Forsaken mod",
-                placeId: /^\d+$/.test(placeVal) ? placeVal : "",
-                featured: isFeatured
               };
-            };
 
-            publishBox.querySelector("#amlr-publish-btn").addEventListener("click", async () => {
-              const modData = await buildModFromInputs();
-              if (!modData) return;
-
-              const statusEl = document.getElementById("amlr-launch-status");
+              placeInput.addEventListener("input", checkPlaceOwnerHint);
+              if (modBeingEdited && modBeingEdited.placeId) {
+                checkPlaceOwnerHint();
+              }
 
               if (modBeingEdited) {
-                let dbSynced = false;
-                try {
-                  await updateSupabaseMod(modBeingEdited.id, modData);
-                  dbSynced = true;
-                } catch (err) {
-                  console.error("AMLR Supabase update failed:", err);
+                publishBox.querySelector("#amlr-cancel-edit-btn").addEventListener("click", () => {
+                  editingModId = null;
+                  renderPanelContent();
+                });
+              }
+
+              const buildModFromInputs = async () => {
+                const nameVal = publishBox.querySelector("#amlr-pub-name").value.trim();
+                const versionVal = publishBox.querySelector("#amlr-pub-version").value.trim() || "1.0";
+                const placeVal = placeInput.value.trim();
+                const descVal = publishBox.querySelector("#amlr-pub-desc").value.trim();
+                const fallbackAuthorInput = publishBox.querySelector("#amlr-pub-author");
+                const authorVal =
+                  currentUsername ||
+                  (fallbackAuthorInput ? fallbackAuthorInput.value.trim() : "") ||
+                  (modBeingEdited ? modBeingEdited.author : "") ||
+                  "Anonymous";
+
+                if (!nameVal) return null;
+
+                let creditsVal = creditsInput.value.trim();
+                if (!creditsVal && /^\d+$/.test(placeVal)) {
+                  const owner = await fetchPlaceOwner(placeVal);
+                  if (owner && owner.toLowerCase() !== authorVal.toLowerCase()) {
+                    creditsVal = `Place by ${owner}`;
+                  }
                 }
 
-                const updatedPublished = publishedMods.map((m) =>
-                  m.id === modBeingEdited.id ? modData : m
-                );
-                const updatedInstalled = installedMods.map((m) =>
-                  m.id === modBeingEdited.id
-                    ? {
-                        ...m,
-                        name: modData.name,
-                        version: modData.version,
-                        author: modData.author,
-                        credits: modData.credits,
-                        description: modData.description,
-                        placeId: modData.placeId
-                      }
-                    : m
-                );
+                const existingId = modBeingEdited
+                  ? modBeingEdited.id
+                  : "mod-" + nameVal.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Date.now();
 
-                editingModId = null;
-                saveUserPublishedMods(updatedPublished, () => {
-                  saveInstalledMods(updatedInstalled, () => {
+                const isFeatured = modBeingEdited
+                  ? Boolean(modBeingEdited.featured) || featuredIds.includes(existingId)
+                  : false;
+
+                return {
+                  id: existingId,
+                  name: nameVal,
+                  version: versionVal,
+                  author: authorVal,
+                  credits: creditsVal,
+                  description: descVal || "Community Forsaken mod",
+                  placeId: /^\d+$/.test(placeVal) ? placeVal : "",
+                  featured: isFeatured
+                };
+              };
+
+              publishBox.querySelector("#amlr-publish-btn").addEventListener("click", async () => {
+                const modData = await buildModFromInputs();
+                if (!modData) return;
+
+                const statusEl = document.getElementById("amlr-launch-status");
+
+                if (modBeingEdited) {
+                  let dbSynced = false;
+                  try {
+                    await updateSupabaseMod(modBeingEdited.id, modData);
+                    dbSynced = true;
+                  } catch (err) {
+                    console.error("AMLR Supabase update failed:", err);
+                  }
+
+                  const updatedPublished = publishedMods.map((m) =>
+                    m.id === modBeingEdited.id ? modData : m
+                  );
+                  const updatedInstalled = installedMods.map((m) =>
+                    m.id === modBeingEdited.id
+                      ? {
+                          ...m,
+                          name: modData.name,
+                          version: modData.version,
+                          author: modData.author,
+                          credits: modData.credits,
+                          description: modData.description,
+                          placeId: modData.placeId
+                        }
+                      : m
+                  );
+
+                  editingModId = null;
+                  saveUserPublishedMods(updatedPublished, () => {
+                    saveInstalledMods(updatedInstalled, () => {
+                      if (statusEl) {
+                        statusEl.textContent = dbSynced
+                          ? `Saved & synced "${modData.name}" to database!`
+                          : `Saved changes to "${modData.name}" locally.`;
+                      }
+                      renderPanelContent();
+                      refreshRemoteShop();
+                    });
+                  });
+                } else {
+                  let dbSynced = false;
+                  try {
+                    await insertSupabaseMod(modData);
+                    dbSynced = true;
+                  } catch (err) {
+                    console.error("AMLR Supabase insert failed:", err);
+                  }
+
+                  const nextPublished = dbSynced ? publishedMods : [...publishedMods, modData];
+                  saveUserPublishedMods(nextPublished, () => {
                     if (statusEl) {
                       statusEl.textContent = dbSynced
-                        ? `Saved & synced "${modData.name}" to database!`
-                        : `Saved changes to "${modData.name}" locally.`;
+                        ? `Published "${modData.name}" to shared Mod Shop!`
+                        : `Published "${modData.name}" locally.`;
                     }
                     renderPanelContent();
                     refreshRemoteShop();
                   });
-                });
-              } else {
-                let dbSynced = false;
-                try {
-                  await insertSupabaseMod(modData);
-                  dbSynced = true;
-                } catch (err) {
-                  console.error("AMLR Supabase insert failed:", err);
                 }
+              });
 
-                const nextPublished = dbSynced ? publishedMods : [...publishedMods, modData];
-                saveUserPublishedMods(nextPublished, () => {
-                  if (statusEl) {
-                    statusEl.textContent = dbSynced
-                      ? `Published "${modData.name}" to shared Mod Shop!`
-                      : `Published "${modData.name}" locally.`;
-                  }
-                  renderPanelContent();
-                  refreshRemoteShop();
-                });
-              }
-            });
+              publishBox.querySelector("#amlr-copy-json-btn").addEventListener("click", async () => {
+                const modData = await buildModFromInputs();
+                if (!modData) return;
 
-            publishBox.querySelector("#amlr-copy-json-btn").addEventListener("click", async () => {
-              const modData = await buildModFromInputs();
-              if (!modData) return;
+                navigator.clipboard?.writeText(JSON.stringify(modData, null, 2));
+                const statusEl = document.getElementById("amlr-launch-status");
+                if (statusEl) {
+                  statusEl.textContent = `Copied JSON for "${modData.name}" to clipboard!`;
+                }
+              });
 
-              navigator.clipboard?.writeText(JSON.stringify(modData, null, 2));
-              const statusEl = document.getElementById("amlr-launch-status");
-              if (statusEl) {
-                statusEl.textContent = `Copied JSON for "${modData.name}" to clipboard!`;
-              }
-            });
-
-            body.appendChild(publishBox);
-          }
+              body.appendChild(publishBox);
+            }
+          });
         });
       });
     });
