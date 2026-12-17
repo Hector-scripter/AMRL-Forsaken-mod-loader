@@ -1,7 +1,7 @@
 > [!WARNING]
 > **Important Notice**
 >
-> ![Important AMLR notice](https://tr.rbxcdn.com/180DAY-589a2a91e1960be2906fa5c624eaf722/930/480/Image/Png/noFilter)
+> <img src="https://tr.rbxcdn.com/180DAY-589a2a91e1960be2906fa5c624eaf722/930/480/Image/Png/noFilter" alt="Important AMLR notice" width="280" />
 >
 > This extention is in danger, in the 15th of december 39 forsaken moddeds got taken down
 
