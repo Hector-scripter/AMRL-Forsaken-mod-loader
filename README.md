@@ -1,3 +1,12 @@
+> [!WARNING]
+> **Important Notice**
+>
+> ![Important AMLR notice](https://tr.rbxcdn.com/180DAY-589a2a91e1960be2906fa5c624eaf722/930/480/Image/Png/noFilter)
+>
+> This extention is in danger, in the 15th of december 39 forsaken moddeds got taken down
+
+
+
 # AMLR — Forsaken Mod Manager
 
 A mod manager, private server launcher, and community mod shop for Roblox (**Forsaken**) that lets players manage mods, browse or publish mods in a shared community Mod Shop, override target Place IDs on launch, launch into private servers, and jump back into recently played mods.
