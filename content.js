@@ -4,7 +4,7 @@
   const DANGER_ALERT_IMAGE_URL =
     "https://tr.rbxcdn.com/180DAY-589a2a91e1960be2906fa5c624eaf722/930/480/Image/Png/noFilter";
   const DANGER_ALERT_MESSAGE =
-    "This extention is in danger, yesterday 39 forsaken moddeds got taken down";
+    "This extention is in danger, in the 15th of december 39 forsaken moddeds got taken down";
   const DANGER_ALERT_STORAGE_KEY = "amlrDismissedDangerAlert_39forsaken";
   const BANNED_USERNAMES = ["hytok0"];
 
